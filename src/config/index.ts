@@ -11,6 +11,7 @@ import {
   MAX_INVITE_TTL_MS,
   MIN_INVITE_TTL_MS,
 } from "../admin/invites.js";
+import { buildAltAuthMethods } from "../auth/alt/registry.js";
 
 /** 一个 Relay 实例的完整配置。 */
 export interface RelayConfig {
@@ -68,6 +69,13 @@ export interface RelayConfig {
   readonly inviteTtlMs: number;
   /** Включённые провайдеры аутентификации (порядок = приоритет). */
   readonly authProviders: readonly string[];
+  /**
+   * Включённые альтернативные способы входа (`RELAY_AUTH_METHODS`), например `nostr`.
+   *
+   * Пустой список — альтернативные способы выключены целиком: кнопок на страницах
+   * входа нет, а `challenge`/`verify` отвечают `method-unavailable` (§8.3).
+   */
+  readonly authMethods: readonly string[];
 }
 
 /** owner 侧流空闲 TTL 的硬上限：超过它 owner 会先回收流。 */
@@ -104,6 +112,7 @@ const DEFAULTS = {
   adminUiEnabled: false,
   inviteTtlMs: DEFAULT_INVITE_TTL_MS,
   authProviders: "local-password",
+  authMethods: "",
 } as const;
 
 /** 配置错误：启动时立即失败，不带病运行。 */
@@ -239,12 +248,49 @@ function readPublicUrl(env: NodeJS.ProcessEnv): string {
 }
 
 /**
+ * Прочитать `RELAY_AUTH_METHODS`: csv-список включённых альтернативных способов входа.
+ *
+ * Неизвестный сборке id — ошибка конфигурации на старте (fail-fast, как у остальных
+ * enum-полей): опечатка в `nostr` иначе молча выключила бы вход по ключу. `nostr`
+ * требует непустой `RELAY_PUBLIC_URL`: подписываемое сообщение содержит адрес релея
+ * (`relay`-тег NIP-42), без него challenge не проверить (§8.3).
+ * @param env - процессное окружение.
+ * @param publicUrl - уже проверенный `RELAY_PUBLIC_URL` (пустая строка — не задан).
+ * @returns список id без дублей в порядке перечисления.
+ * @throws {ConfigError} неизвестный метод либо `nostr` без публичного URL.
+ */
+function readAuthMethods(env: NodeJS.ProcessEnv, publicUrl: string): readonly string[] {
+  const raw = readString(env, "RELAY_AUTH_METHODS", DEFAULTS.authMethods);
+  const methods: string[] = [];
+  for (const value of raw.split(",")) {
+    const id = value.trim();
+    if (id === "" || methods.includes(id)) continue;
+    methods.push(id);
+  }
+  const known = buildAltAuthMethods().map((method) => method.id);
+  for (const id of methods) {
+    if (!known.includes(id)) {
+      throw new ConfigError(
+        `RELAY_AUTH_METHODS: unknown method ${JSON.stringify(id)} (known: ${known.length === 0 ? "none" : known.join(", ")})`,
+      );
+    }
+  }
+  if (methods.includes("nostr") && publicUrl === "") {
+    throw new ConfigError(
+      'RELAY_AUTH_METHODS includes "nostr" but RELAY_PUBLIC_URL is empty: the signed message must contain the relay address',
+    );
+  }
+  return methods;
+}
+
+/**
  * 从环境变量构造配置。
  * @param env - 进程环境，测试时可注入。
  * @returns 校验后的配置。
  * @throws {ConfigError} 任何字段非法时。
  */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): RelayConfig {
+  const publicUrl = readPublicUrl(env);
   const streamIdleTtlMs = readInt(
     env,
     "RELAY_STREAM_IDLE_TTL_MS",
@@ -263,7 +309,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RelayConfig {
   return {
     host: readString(env, "RELAY_HOST", DEFAULTS.host),
     port: readInt(env, "RELAY_PORT", DEFAULTS.port, 1, 65_535),
-    publicUrl: readPublicUrl(env),
+    publicUrl,
     databasePath: readString(env, "RELAY_DATABASE_PATH", DEFAULTS.databasePath),
     usersFile: readString(env, "RELAY_USERS_FILE", DEFAULTS.usersFile),
     signingSecret: readSigningSecret(env),
@@ -406,5 +452,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RelayConfig {
       .split(",")
       .map((value) => value.trim())
       .filter((value) => value !== ""),
+    authMethods: readAuthMethods(env, publicUrl),
   };
 }

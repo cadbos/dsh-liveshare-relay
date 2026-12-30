@@ -77,6 +77,8 @@ export function errorMessage(code: AdminErrorCode): string {
       return "This invitation does not exist.";
     case "public-url-not-configured":
       return "Set RELAY_PUBLIC_URL to issue invite links";
+    case "external-id-taken":
+      return "This key is already linked to another account.";
   }
 }
 

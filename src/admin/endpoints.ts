@@ -76,6 +76,7 @@ export function statusForAdminError(code: AdminErrorCode): number {
     case "subject-exists":
     case "last-owner":
     case "last-admin":
+    case "external-id-taken":
     case "public-url-not-configured":
       return 409;
     case "invalid-user-id":

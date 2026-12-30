@@ -19,6 +19,9 @@ import { buildAuthRegistry } from "./auth/providers/index.js";
 import type { AuthRegistry } from "./auth/providers/registry.js";
 import { createLogger, type Logger } from "./log/index.js";
 import { AdminService } from "./admin/service.js";
+import { AltAuthRegistry, buildAltAuthMethods } from "./auth/alt/registry.js";
+import { AltAuthService, type AltAuthDeps } from "./auth/alt/service.js";
+import { routeAltAuth, type AltAuthRouteDeps } from "./auth/alt/routes.js";
 import { routeAdmin, type AdminDeps } from "./admin/endpoints.js";
 import { routeRegister, type RegisterDeps } from "./admin/register.js";
 import { routeAdminUi } from "./admin/ui/routes.js";
@@ -232,11 +235,38 @@ export function createRelay(config: RelayConfig): Relay {
     shares: stores.shares,
     audit: stores.audit,
     invites: stores.invites,
+    authMethods: stores.authMethods,
     sessions,
     publicUrl: config.publicUrl,
     inviteTtlMs: config.inviteTtlMs,
     now,
   });
+  // Альтернативный вход по ключу (§1.7–§1.9): методы, включённые в
+  // RELAY_AUTH_METHODS; неизвестный id уже отсеян конфигом на старте.
+  const altRegistry = new AltAuthRegistry(buildAltAuthMethods(), config.authMethods);
+  const altAuthDeps: AltAuthDeps = {
+    registry: altRegistry,
+    users: stores.users,
+    sessions,
+    challenges: stores.authChallenges,
+    authMethods: stores.authMethods,
+    audit: stores.audit,
+    admin: adminService,
+    adminUiEnabled: config.adminUiEnabled,
+    publicUrl: config.publicUrl,
+    now,
+  };
+  const altAuthService = new AltAuthService(altAuthDeps);
+  const altAuthRouteDeps: AltAuthRouteDeps = {
+    service: altAuthService,
+    sessions,
+    users: stores.users,
+    limiter: loginLimiter,
+    trustProxy: config.trustProxy,
+    publicUrl: config.publicUrl,
+    maxBodyBytes: config.maxRequestBodyBytes,
+    now,
+  };
   const adminDeps: AdminDeps = {
     service: adminService,
     audit: stores.audit,
@@ -487,6 +517,11 @@ export function createRelay(config: RelayConfig): Relay {
     // Профиль не закрыт `RELAY_ADMIN_UI_ENABLED`: это самообслуживание, а не панель.
     if (await routeRegister(req, res, url, registerDeps)) return;
     if (await routeProfile(req, res, url, profileDeps)) return;
+
+    // Альтернативный вход по ключу (§1.9): challenge/verify. Префикс
+    // `/__liveshare/auth/` не пересекается с существующими маршрутами:
+    // `/__liveshare/auth/start` под шаблон не подходит и обрабатывается ниже.
+    if (await routeAltAuth(req, res, url, altAuthRouteDeps)) return;
 
     // owner 登录
     if (path === "/__liveshare/owner-login") {
@@ -927,6 +962,8 @@ export async function main(): Promise<void> {
     relay.stores.sessions.prune(now);
     // Терминальные приглашения живут ограниченный срок (история в панели), но не вечно.
     relay.stores.invites.prune(now);
+    // Одноразовые challenge ALT-входа живут 5 минут (§1.9): просроченные удаляются.
+    relay.stores.authChallenges.prune(now);
     relay.stores.audit.prune(now - 90 * 24 * 3600_000);
     // 空闲超时的流：通过 RPC 通知 owner 取消，而不是 tunnel.cancel。
     // tunnel.cancel 取消的是 pending 请求（按 tunnel 自己的 id 编号），

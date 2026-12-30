@@ -27,6 +27,7 @@ import { randomToken, toIsoString } from "../shared/crypto.js";
 import {
   hashToken,
   type AuditStore,
+  type AuthMethodStore,
   type InviteRecord,
   type InviteStore,
   type ShareStore,
@@ -58,6 +59,7 @@ export type AdminErrorCode =
   | "invalid-policy"
   | "invite-invalid"
   | "invite-not-found"
+  | "external-id-taken"
   | "public-url-not-configured";
 
 /** Результат админ-операции. */
@@ -71,6 +73,8 @@ export interface AdminServiceDeps {
   readonly shares: ShareStore;
   readonly audit: AuditStore;
   readonly invites: InviteStore;
+  /** Привязки альтернативных способов входа: активация приглашения ключом (§3.4). */
+  readonly authMethods: AuthMethodStore;
   /** Отзыв сессий при бане, снятии `admin`, сбросе пароля и удалении. */
   readonly sessions: SessionService;
   /** Публичный URL релея: из него собирается ссылка приглашения. */
@@ -116,13 +120,43 @@ export interface InviteView {
   readonly revokedAt?: number;
 }
 
-/** Входные данные регистрации по приглашению (парольный путь). */
-export interface RegisterFromInviteRequest {
+/** Внешний ключ, которым активируется приглашение (§3.4, альт-вход). */
+export interface RegisterAltCredential {
+  /** id метода (`nostr`). */
+  readonly method: string;
+  /** Канонический внешний id: для `nostr` — hex pubkey в нижнем регистре. */
+  readonly externalId: string;
+}
+
+/** Регистрация по приглашению с паролем (§3.2). */
+export interface RegisterFromInvitePasswordRequest {
   readonly login: string;
   readonly password: string;
   readonly roles: readonly string[];
   readonly displayName?: string;
+  readonly alt?: undefined;
 }
+
+/** Регистрация по приглашению внешним ключом вместо пароля (§3.4, альт-вход). */
+export interface RegisterFromInviteAltRequest {
+  readonly alt: RegisterAltCredential;
+  readonly roles: readonly string[];
+  /** Пусто или не задано — логин генерирует релей (`u-…`). */
+  readonly login?: string;
+  readonly displayName?: string;
+  /**
+   * Синхронный хук внутри транзакции `invites.consume` (потребление challenge,
+   * §1.9): если он бросит, откатывается всё — приглашение остаётся `pending`,
+   * пользователь и привязка ключа не создаются.
+   */
+  readonly onValid?: () => void;
+  readonly password?: undefined;
+}
+
+/** Входные данные регистрации по приглашению: пароль или внешний ключ. */
+export type RegisterFromInviteRequest =
+  | RegisterFromInvitePasswordRequest
+  | RegisterFromInviteAltRequest;
 
 /** Итог успешной регистрации по приглашению. */
 export interface RegisterResult {
@@ -141,6 +175,12 @@ export const ADMIN_API_ACTOR = "admin";
 
 /** Роли, которые пользователь может взять себе при регистрации. */
 const REGISTRATION_ROLES: readonly UserRole[] = ["owner", "viewer"];
+
+/** Префикс логина, который релей генерирует в ALT-ветке регистрации (§3.4). */
+const GENERATED_LOGIN_PREFIX = "u-";
+
+/** Сколько раз релей пробует подобрать свободный сгенерированный логин. */
+const LOGIN_GENERATION_ATTEMPTS = 5;
 
 function ok<T>(value: T): AdminOutcome<T> {
   return { ok: true, value };
@@ -533,8 +573,11 @@ export class AdminService {
    * Любая ошибка оставляет приглашение `pending` — пользователь исправляет форму
    * и отправляет снова. Аккаунт создаётся в транзакции `invites.consume`, поэтому
    * гонка двух регистраций с одним токеном даёт ровно одного победителя.
+   *
+   * С `alt` (§3.4) пароль не задаётся: вместо него привязывается внешний ключ,
+   * а логин при отсутствии генерирует релей — см. `registerFromInviteAlt`.
    * @param token - токен из ссылки приглашения.
-   * @param input - логин, пароль, роли и отображаемое имя.
+   * @param input - логин, пароль, роли и отображаемое имя (или `alt` + роли).
    * @param actorKey - кто выполнил (по умолчанию — ключ самого пользователя).
    * @returns созданный аккаунт и его роли.
    */
@@ -543,6 +586,9 @@ export class AdminService {
     input: RegisterFromInviteRequest,
     actorKey?: string,
   ): Promise<AdminOutcome<RegisterResult>> {
+    if (input.alt !== undefined) {
+      return this.registerFromInviteAlt(token, input, actorKey);
+    }
     const tokenHash = hashToken(token);
     const now = this.deps.now();
     if (this.pendingInvite(token) === undefined) return err("invite-invalid");
@@ -600,6 +646,119 @@ export class AdminService {
       actorKey ?? (user === undefined ? login : relayActorKey(user)),
     );
     return ok({ userId: login, roles });
+  }
+
+  /**
+   * Активировать приглашение внешним ключом вместо пароля (§3.4, альт-вход).
+   *
+   * Шаги те же, что у парольной ветки: токен → роли → логин, дальше аккаунт и
+   * привязка ключа создаются в одной транзакции `invites.consume`. Пароль не
+   * задаётся (`passwordHash === undefined`), поэтому аккаунт считается
+   * активированным за счёт привязки (`hasCredential === true`). Конфликт ключа
+   * (занят другим аккаунтом) откатывает всю транзакцию: приглашение остаётся
+   * `pending`, пользователь не создаётся, наружу — `external-id-taken`.
+   * @param token - токен из ссылки приглашения.
+   * @param input - внешний ключ, роли, необязательные логин и displayName.
+   * @param actorKey - кто выполнил (по умолчанию — ключ созданного пользователя).
+   * @returns созданный аккаунт и его роли.
+   */
+  private registerFromInviteAlt(
+    token: string,
+    input: RegisterFromInviteAltRequest,
+    actorKey?: string,
+  ): AdminOutcome<RegisterResult> {
+    const now = this.deps.now();
+    if (this.pendingInvite(token) === undefined) return err("invite-invalid");
+    const roles = normalizeRegistrationRoles(input.roles);
+    if (roles === undefined) return err("invalid-role");
+    const requestedLogin = (input.login ?? "").trim();
+    if (requestedLogin !== "" && !isValidIdentifier(requestedLogin)) {
+      return err("invalid-user-id");
+    }
+    // Явно выбранный логин проверяется по всей таблице, включая мягко удалённых.
+    if (requestedLogin !== "" && this.deps.users.find(requestedLogin) !== undefined) {
+      return err("user-exists");
+    }
+
+    let conflict: AdminErrorCode | undefined;
+    let unexpected: unknown;
+    const created = this.deps.invites.consume(hashToken(token), now, () => {
+      // Внутри транзакции логин выбирается заново: его мог занять параллельный запрос.
+      const login = this.pickRegistrationLogin(requestedLogin);
+      if (login === undefined) {
+        conflict = "user-exists";
+        throw new Error("registration-conflict");
+      }
+      const trimmedName = (input.displayName ?? "").trim();
+      const displayName = (trimmedName === "" ? login : trimmedName).slice(
+        0,
+        MAX_DISPLAY_NAME_LENGTH,
+      );
+      try {
+        this.deps.users.create({
+          userId: login,
+          subjectId: login,
+          displayName,
+          passwordHash: undefined,
+          roles,
+          now,
+        });
+      } catch (error) {
+        if (isUniqueUserConflict(error)) {
+          conflict = "user-exists";
+          throw error;
+        }
+        unexpected = error;
+        throw error;
+      }
+      const linked = this.deps.authMethods.link(
+        login,
+        input.alt.method,
+        input.alt.externalId,
+        now,
+      );
+      if (linked === "conflict") {
+        conflict = "external-id-taken";
+        throw new Error("auth-method-conflict");
+      }
+      // Потребление challenge идёт в этой же транзакции (§1.9): его откат
+      // откатывает и приглашение, и созданного пользователя.
+      input.onValid?.();
+      return login;
+    });
+    if (unexpected !== undefined) throw unexpected;
+    if (created === undefined) return err(conflict ?? "invite-invalid");
+
+    const user = this.deps.users.get(created);
+    this.recordAudit(
+      "user.register.completed",
+      `user=${created} roles=${roles.join(",")} method=${input.alt.method}`,
+      actorKey ?? (user === undefined ? created : relayActorKey(user)),
+    );
+    return ok({ userId: created, roles });
+  }
+
+  /**
+   * Выбрать логин для ALT-регистрации (вызывается внутри транзакции приглашения).
+   *
+   * Явно заданный логин отдаётся как есть, если он свободен; при пустом логине
+   * релей генерирует `u-` + `randomToken(8)` — до {@link LOGIN_GENERATION_ATTEMPTS}
+   * попыток, каждая проверяется по всей таблице `users` (включая удалённых).
+   * `subjectId` при регистрации всегда равен логину (§1.6).
+   * @param requested - логин из формы (пустая строка — не задан).
+   * @returns свободный логин или undefined, если подобрать не удалось.
+   */
+  private pickRegistrationLogin(requested: string): string | undefined {
+    if (requested !== "") {
+      return this.deps.users.find(requested) === undefined ? requested : undefined;
+    }
+    for (let attempt = 0; attempt < LOGIN_GENERATION_ATTEMPTS; attempt += 1) {
+      const candidate = `${GENERATED_LOGIN_PREFIX}${randomToken(8)}`;
+      if (isValidIdentifier(candidate) && this.deps.users.find(candidate) === undefined) {
+        return candidate;
+      }
+    }
+    return undefined;
   }
 
   /**
