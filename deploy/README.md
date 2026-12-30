@@ -89,13 +89,64 @@ host, over an SSH tunnel (`ssh -L 8787:127.0.0.1:8787 relay-host`), or from a sh
 runs the CLI. Set `RELAY_ADMIN_LOCALHOST_ONLY=false` only if the admin API really has to
 be reachable through the proxy; the token is then the only boundary.
 
+The web panel below is a separate contour and does not need the token: it signs accounts
+holding the `admin` role in on its own login page and is off unless
+`RELAY_ADMIN_UI_ENABLED=true`.
+
 ## 5. Point DSH at the relay
 
 In the DSH share dialog, enter the relay base URL (`https://relay.example.com`) once; the
 owner state file keeps it for later shares. The share link that DSH produces looks like
 `https://relay.example.com/?shareId=...`.
 
-## 6. Verify
+## 6. Admin panel, invitations and restore
+
+The browser panel is **off by default**. Turn it on in `/etc/dsh-liveshare-relay/relay.env`:
+
+```sh
+RELAY_ADMIN_UI_ENABLED=true
+# invite links are built from this URL, so it must be the external https one
+RELAY_PUBLIC_URL=https://relay.example.com
+```
+
+```sh
+sudo systemctl restart dsh-liveshare-relay
+```
+
+The panel admits accounts holding the `admin` role: give one account that role in
+`users.yaml` (see `deploy/users.yaml.example` — `carol`) or with
+`dsh-liveshare-relay user set-role <id> --role admin`. Then open
+`https://relay.example.com/__liveshare/admin-ui/` and sign in on its own login page. Panel
+password sign-in uses the `local-password` provider, so keep it in `RELAY_AUTH_PROVIDERS`.
+The panel sends `x-frame-options: DENY` itself; the reverse proxy needs no extra headers.
+
+Invite somebody:
+
+1. Open **Create invite link** (or `/__liveshare/admin-ui/invitations`), optionally fill
+   *Valid for (days)* (1–365; empty means `RELAY_INVITE_TTL_MS`, 7 days) and press
+   **Create invite link**.
+2. Copy the link from the page — it is shown **only once** (the relay stores just the
+   SHA-256 of the token). The CLI produces the same link: `dsh-liveshare-relay user invite
+   --ttl 7d`.
+3. Send it to the person: on `/__liveshare/register` they choose their own login, password
+   and roles; the invite is single-use and expires.
+4. `Invitations` lists every link with its status (`pending` / `used` / `revoked` /
+   `expired`) and `usedBy` — the account created with it. A pending link can be revoked
+   there; an expired or used one cannot be revived.
+
+Restore a deleted user: deletion in the panel is a **soft delete** — the account moves to
+the **Deleted** tab with its roles and password kept. Open the account there and press
+**Restore** (or run `dsh-liveshare-relay user restore <id>`). A permanent removal is
+CLI-only: `dsh-liveshare-relay user purge <id> --force`.
+
+`RELAY_PUBLIC_URL` must be the external URL in every invite link — behind a proxy that is
+`https://relay.example.com`, not `http://127.0.0.1:8787`. Without it no invite is issued:
+the panel answers `Set RELAY_PUBLIC_URL to issue invite links`, and the CLI fails with the
+same hint. The CLI reads the variable from its own environment, so run it as
+`RELAY_PUBLIC_URL=https://relay.example.com dsh-liveshare-relay user invite` if the shell
+does not have it.
+
+## 7. Verify
 
 ```sh
 # health

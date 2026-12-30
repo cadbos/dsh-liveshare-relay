@@ -50,10 +50,13 @@ Common environment:
   RELAY_HOST              listen address (default 127.0.0.1)
   RELAY_PORT              listen port (default 8787)
   RELAY_DATABASE_PATH     SQLite file (default ./data/relay.db)
-  RELAY_PUBLIC_URL        public base URL, decides the Secure cookie flag
+  RELAY_PUBLIC_URL        public base URL, decides the Secure cookie flag and is
+                          required for invite links
   RELAY_TRUST_PROXY       trust X-Forwarded-For / X-Forwarded-Proto (default false)
-  RELAY_ADMIN_TOKEN       enables the admin API (empty = disabled)
+  RELAY_ADMIN_TOKEN       enables the JSON admin API (empty = disabled)
   RELAY_ADMIN_LOCALHOST_ONLY  restrict admin API to loopback (default true)
+  RELAY_ADMIN_UI_ENABLED  enables the web panel /__liveshare/admin-ui/ (default false)
+  RELAY_INVITE_TTL_MS     default invite lifetime, 1h..365d (default 604800000)
   RELAY_LOG_ENABLED       enable logging (default false)
   RELAY_LOG_LEVEL         error|warn|info|debug|trace (default info)
   RELAY_LOG_FORMAT        json|text (default json)

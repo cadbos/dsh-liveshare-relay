@@ -1,19 +1,26 @@
-# users.yaml — relay accounts (imported into SQLite on first start)
+# users.yaml — relay accounts (merged into SQLite on every start)
 #
 # Generate a hash with:
 #   dsh-liveshare-relay hash-password 'your-password'
 #
-# This file is an import/export format: the relay imports it into its SQLite
-# store when the user table is empty, then manages users through the CLI or the
-# admin API. Regenerating the file does not overwrite existing users.
+# This file is an import/export format: the relay merges it into its SQLite
+# store on every start. New accounts are added; existing rows are never
+# overwritten — roles, password, `disabled` and a soft delete made in the admin
+# panel survive a restart (bring a deleted account back with `Restore` in the
+# panel or `dsh-liveshare-relay user restore <id>`). Duplicated subjectId values
+# are skipped with a warning. After the first start, manage users through the
+# CLI, the admin API or the web panel (`RELAY_ADMIN_UI_ENABLED=true`).
 #
 # Roles:
 #   owner      — may log in, authorize a DSH host, and publish shares
 #   viewer     — may sign in to view and interact with shared sessions
-#   watch-only — may sign in read-only (capability flag)
+#   watch-only — deprecated: use the per-share policy instead; read-only flag
 #   banned     — authentication is refused
-#   admin      — may call the admin API
+#   admin      — opens the web panel /__liveshare/admin-ui/* when
+#                RELAY_ADMIN_UI_ENABLED=true; it does NOT authenticate the JSON
+#                admin API (that one is token-only, RELAY_ADMIN_TOKEN)
 # One account may hold several roles (an owner usually also reads its own shares).
+# A user may also carry `disabled: true`.
 users:
   alice:
     subjectId: alice
@@ -28,4 +35,15 @@ users:
     displayName: Bob
     password: scrypt$<salt>$<hash>
     roles:
+      - viewer
+
+  # Administrator of the web panel (RELAY_ADMIN_UI_ENABLED=true): the panel
+  # requires the `admin` role; `viewer` lets the same account watch shares and
+  # use the self-service profile (/__liveshare/profile).
+  carol:
+    subjectId: carol
+    displayName: Carol
+    password: scrypt$<salt>$<hash>
+    roles:
+      - admin
       - viewer
