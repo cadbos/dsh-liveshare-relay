@@ -39,6 +39,18 @@ export const AUTH_NONCE_COOKIE_PATH = "/__liveshare/auth";
 /** Маршрут challenge/verify: `/__liveshare/auth/<method>/<challenge|verify>`. */
 const ALT_AUTH_PATH = /^\/__liveshare\/auth\/([^/]+)\/(challenge|verify)$/u;
 
+/**
+ * Квота выдачи challenge на IP за окно (§1.9).
+ *
+ * `challenge` анонимный и пишет строку в `auth_challenges`, поэтому у него
+ * отдельный счётчик: перебор пароля и неудачные подписи его не расходуют, а
+ * флуд запросами challenge не растянет таблицу.
+ */
+export const CHALLENGE_RATE_LIMIT_MAX = 60;
+
+/** Окно квоты challenge: одна минута. */
+export const CHALLENGE_RATE_LIMIT_WINDOW_MS = 60_000;
+
 /** Код отказа, который умеет вернуть HTTP-слой (включая лимитер). */
 export type AltAuthErrorKey = AltAuthErrorCode | "rate-limited";
 
@@ -86,6 +98,8 @@ export interface AltAuthRouteDeps {
   readonly sessions: SessionService;
   readonly users: UserStore;
   readonly limiter: RateLimiter;
+  /** Квота выдачи challenge: ограничивает запись в `auth_challenges`. */
+  readonly challengeLimiter: RateLimiter;
   readonly trustProxy: boolean;
   readonly publicUrl: string;
   readonly maxBodyBytes: number;
@@ -172,6 +186,19 @@ export async function routeAltAuth(
     );
     sendAltError(res, "rate-limited");
     return true;
+  }
+  if (match[2] === "challenge") {
+    // Своя квота: `challenge` анонимный, а каждый успешный запрос добавляет
+    // строку в `auth_challenges`. Считается каждый запрос, включая отклонённые.
+    if (deps.challengeLimiter.isBlocked(ip, now)) {
+      res.setHeader(
+        "retry-after",
+        String(Math.ceil(deps.challengeLimiter.retryAfterMs(ip, now) / 1000)),
+      );
+      sendAltError(res, "rate-limited");
+      return true;
+    }
+    deps.challengeLimiter.recordFailure(ip, now);
   }
 
   let body: Record<string, unknown>;

@@ -4,6 +4,7 @@
 
 import { describe, expect, it, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -117,6 +118,65 @@ async function postProfile(
     },
     body: params,
     redirect: "manual",
+  });
+}
+
+/**
+ * Отправить форму профиля потоково: первая половина тела уходит, затем
+ * вызывается `midFlight` (состояние БД меняется, пока обработчик ждёт тело),
+ * затем вторая половина.
+ * @param baseUrl - базовый URL релея.
+ * @param cookie - cookie сеанса.
+ * @param fields - поля формы.
+ * @param midFlight - изменение состояния БД на середине чтения тела.
+ * @returns статус, `location` и тело ответа.
+ */
+async function postProfileMidFlight(
+  baseUrl: string,
+  cookie: string,
+  fields: Readonly<Record<string, FormValue>>,
+  midFlight: () => void,
+): Promise<{ status: number; location: string; body: string }> {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(fields)) {
+    if (typeof value === "string") params.append(key, value);
+    else for (const item of value) params.append(key, item);
+  }
+  const payload = Buffer.from(params.toString(), "utf8");
+  const split = Math.floor(payload.length / 2);
+  const url = new URL("/__liveshare/profile", baseUrl);
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        hostname: url.hostname,
+        port: url.port,
+        path: url.pathname,
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          "content-length": String(payload.length),
+          cookie,
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            location: String(res.headers.location ?? ""),
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      },
+    );
+    req.on("error", reject);
+    req.write(payload.subarray(0, split));
+    // Обработчик уже вызван и ждёт остаток тела: меняем состояние на середине.
+    setTimeout(() => {
+      midFlight();
+      req.end(payload.subarray(split));
+    }, 50);
   });
 }
 
@@ -933,3 +993,116 @@ describe("профиль: способы входа (альт-вход)", () => 
   });
 });
 
+
+describe("профиль: состояние перепроверяется после чтения тела", () => {
+  let running: Running;
+
+  beforeEach(async () => {
+    running = await startRelay();
+  });
+
+  afterEach(async () => {
+    await running.relay.close();
+    rmSync(running.dir, { recursive: true, force: true });
+  });
+
+  it("бан во время чтения тела: смена ролей — 403, роль banned не теряется", async () => {
+    const session = sessionFor(running.relay, "viewer1");
+    const res = await postProfileMidFlight(
+      running.baseUrl,
+      session.cookie,
+      { action: "roles", csrf: session.csrf, roles: ["viewer"] },
+      () => {
+        running.relay.stores.users.setRoles(
+          "viewer1",
+          ["viewer", "banned"],
+          Date.now(),
+        );
+      },
+    );
+    expect(res.status).toBe(403);
+    expect(res.body).toContain("This account cannot sign in");
+    expect(running.relay.users.find("viewer1")?.roles).toEqual([
+      "banned",
+      "viewer",
+    ]);
+    expect(
+      recentAudit(running.relay).some(
+        (item) => item["event"] === "user.profile.roles",
+      ),
+    ).toBe(false);
+  });
+
+  it("роль admin, выданная во время чтения тела, сохраняется при записи ролей", async () => {
+    const session = sessionFor(running.relay, "viewer1");
+    const res = await postProfileMidFlight(
+      running.baseUrl,
+      session.cookie,
+      { action: "roles", csrf: session.csrf, roles: ["viewer", "owner"] },
+      () => {
+        running.relay.stores.users.setRoles(
+          "viewer1",
+          ["viewer", "admin"],
+          Date.now(),
+        );
+      },
+    );
+    expect(res.status).toBe(303);
+    expect(running.relay.users.find("viewer1")?.roles).toEqual([
+      "admin",
+      "owner",
+      "viewer",
+    ]);
+  });
+
+  it("отзыв сеанса во время чтения тела: смена имени — 303 на вход, имя не меняется", async () => {
+    const session = sessionFor(running.relay, "viewer1");
+    const res = await postProfileMidFlight(
+      running.baseUrl,
+      session.cookie,
+      { action: "profile", csrf: session.csrf, displayName: "Hijacked" },
+      () => {
+        running.relay.sessions.revokeUser("viewer1");
+      },
+    );
+    expect(res.status).toBe(303);
+    expect(res.location).toBe(LOGIN_URL);
+    expect(running.relay.users.find("viewer1")?.displayName).toBe(
+      "viewer1 display",
+    );
+  });
+
+  it("отзыв сеанса во время смены пароля: 303 на вход, старый пароль продолжает работать", async () => {
+    const session = sessionFor(running.relay, "viewer1");
+    const res = await postProfileMidFlight(
+      running.baseUrl,
+      session.cookie,
+      {
+        action: "password",
+        csrf: session.csrf,
+        current: PASSWORD,
+        password: "hijacked-password-1",
+        confirm: "hijacked-password-1",
+      },
+      () => {
+        running.relay.sessions.revokeUser("viewer1");
+      },
+    );
+    expect(res.status).toBe(303);
+    expect(res.location).toBe(LOGIN_URL);
+    const oldPassword = await running.relay.auth.authenticate("local-password", {
+      userId: "viewer1",
+      secret: PASSWORD,
+      ip: "127.0.0.1",
+      now: Date.now(),
+    });
+    expect(oldPassword.ok).toBe(true);
+    const newPassword = await running.relay.auth.authenticate("local-password", {
+      userId: "viewer1",
+      secret: "hijacked-password-1",
+      ip: "127.0.0.1",
+      now: Date.now(),
+    });
+    expect(newPassword.ok).toBe(false);
+  });
+});

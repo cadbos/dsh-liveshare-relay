@@ -300,6 +300,8 @@ describe("runUserCommand: мягкое удаление, restore и purge", () =
     );
     expect(purged.code).toBe(0);
     expect(purged.stdout).toContain("purged bob");
+    // Напоминание: запись в users.yaml вернёт аккаунт при следующем старте.
+    expect(purged.stdout).toContain("users.yaml");
     expect(stores.users.find("bob")).toBeUndefined();
   });
 

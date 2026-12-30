@@ -143,7 +143,9 @@ Invite somebody:
 Restore a deleted user: deletion in the panel is a **soft delete** — the account moves to
 the **Deleted** tab with its roles and password kept. Open the account there and press
 **Restore** (or run `dsh-liveshare-relay user restore <id>`). A permanent removal is
-CLI-only: `dsh-liveshare-relay user purge <id> --force`.
+CLI-only: `dsh-liveshare-relay user purge <id> --force`. The purge deletes the row for good,
+but if the same login is still listed in `users.yaml` the next start re-imports it — remove
+that entry from the file too (the CLI prints the same reminder).
 
 `RELAY_PUBLIC_URL` must be the external URL in every invite link — behind a proxy that is
 `https://relay.example.com`, not `http://127.0.0.1:8787`. Without it no invite is issued:

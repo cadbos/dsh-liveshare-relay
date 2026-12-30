@@ -361,7 +361,11 @@ export async function runUserCommand(
         failOutcome(outcome.error);
         return 1;
       }
-      out(`purged ${userId}`);
+      // Строка из users.yaml при следующем старте создаст аккаунт заново:
+      // предупреждаем сразу, чтобы «purge» не считался окончательным.
+      out(
+        `purged ${userId} (hard delete; if the account is still listed in users.yaml, remove it there too — the next start re-imports it)`,
+      );
       return 0;
     }
     case "list": {

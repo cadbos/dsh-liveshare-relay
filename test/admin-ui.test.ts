@@ -4,6 +4,7 @@
 
 import { describe, expect, it, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -114,6 +115,67 @@ async function postForm(
     },
     body: params,
     redirect: "manual",
+  });
+}
+
+/**
+ * Отправить форму панели потоково: первая половина тела уходит, затем
+ * вызывается `midFlight` (состояние БД меняется, пока обработчик ждёт тело),
+ * затем вторая половина.
+ * @param baseUrl - базовый URL релея.
+ * @param path - путь панели.
+ * @param cookie - cookie admin-сессии.
+ * @param fields - поля формы.
+ * @param midFlight - изменение состояния БД на середине чтения тела.
+ * @returns статус, `set-cookie` и тело ответа.
+ */
+async function postFormMidFlight(
+  baseUrl: string,
+  path: string,
+  cookie: string,
+  fields: Readonly<Record<string, FormValue>>,
+  midFlight: () => void,
+): Promise<{ status: number; setCookie: readonly string[]; body: string }> {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(fields)) {
+    if (typeof value === "string") params.append(key, value);
+    else for (const item of value) params.append(key, item);
+  }
+  const payload = Buffer.from(params.toString(), "utf8");
+  const split = Math.floor(payload.length / 2);
+  const url = new URL(path, baseUrl);
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        hostname: url.hostname,
+        port: url.port,
+        path: url.pathname,
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          "content-length": String(payload.length),
+          cookie,
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            setCookie: res.headers["set-cookie"] ?? [],
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      },
+    );
+    req.on("error", reject);
+    req.write(payload.subarray(0, split));
+    // Обработчик уже вызван и ждёт остаток тела: меняем состояние на середине.
+    setTimeout(() => {
+      midFlight();
+      req.end(payload.subarray(split));
+    }, 50);
   });
 }
 
@@ -948,6 +1010,62 @@ describe("админ-панель: снятие роли admin при актив
       "Access denied — administrator privileges are required",
     );
     expect(running.relay.users.find("viewer1")?.disabled).toBe(false);
+  });
+
+  it("роль admin снята во время чтения тела: мутация — 403, пользователь остаётся активным", async () => {
+    const session = await adminLogin(running);
+    const res = await postFormMidFlight(
+      running.baseUrl,
+      "/__liveshare/admin-ui/users/viewer1/disable",
+      session.cookie,
+      { csrf: session.csrf },
+      () => {
+        // admin2 остаётся администратором, поэтому guard пропускает смену ролей.
+        running.relay.stores.users.setRoles("admin1", ["viewer"], Date.now());
+      },
+    );
+    expect(res.status).toBe(403);
+    expect(res.body).toContain("Forbidden");
+    expect(res.setCookie.join("; ")).toContain("Max-Age=0");
+    expect(running.relay.users.find("viewer1")?.disabled).toBe(false);
+    expect(
+      running.relay.stores.audit
+        .listRecent(50)
+        .some((item) => item["event"] === "admin.user.update"),
+    ).toBe(false);
+  });
+
+  it("сеанс отозван во время чтения тела: мутация — 403, cookie очищена", async () => {
+    const session = await adminLogin(running);
+    const res = await postFormMidFlight(
+      running.baseUrl,
+      "/__liveshare/admin-ui/users/viewer1/disable",
+      session.cookie,
+      { csrf: session.csrf },
+      () => {
+        running.relay.sessions.revokeUser("admin1");
+      },
+    );
+    expect(res.status).toBe(403);
+    expect(res.body).toContain("Forbidden");
+    expect(res.setCookie.join("; ")).toContain("Max-Age=0");
+    expect(running.relay.users.find("viewer1")?.disabled).toBe(false);
+  });
+
+  it("роль admin снята во время чтения тела: выпуск приглашения — 403, ссылка не выпущена", async () => {
+    const session = await adminLogin(running);
+    const res = await postFormMidFlight(
+      running.baseUrl,
+      "/__liveshare/admin-ui/invitations",
+      session.cookie,
+      { csrf: session.csrf },
+      () => {
+        running.relay.stores.users.setRoles("admin1", ["viewer"], Date.now());
+      },
+    );
+    expect(res.status).toBe(403);
+    expect(res.body).toContain("Forbidden");
+    expect(running.relay.stores.invites.list()).toHaveLength(0);
   });
 });
 

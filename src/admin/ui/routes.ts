@@ -36,10 +36,12 @@ import {
   type UserCardAction,
 } from "./pages.js";
 import {
+  clearAdminCookie,
   handleAdminLoginPage,
   handleAdminLoginSubmit,
   handleAdminLogout,
   requireAdminUi,
+  resolveAdminSession,
   sendAdminHtml,
   type AdminUiDeps,
 } from "./session.js";
@@ -246,6 +248,35 @@ function csrfValid(
 }
 
 /**
+ * Перепроверить права администратора после `await` чтения тела (§7.1).
+ *
+ * `requireAdminUi` отрабатывает до чтения формы, а за время `await` роль `admin`
+ * могли снять, аккаунт — забанить/отключить, а сеанс — отозвать. Мутация
+ * применяется, только если сеанс всё ещё тот же и права на месте; иначе cookie
+ * очищается и отдаётся `403`.
+ * @param req - запрос.
+ * @param res - ответ.
+ * @param deps - зависимости.
+ * @param active - сессия и админ на момент входа в обработчик.
+ * @returns можно ли применять действие.
+ */
+function adminRightsCurrent(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: AdminUiDeps,
+  active: ActiveAdmin,
+): boolean {
+  const state = resolveAdminSession(req, deps);
+  if (state.kind === "ok" && state.record.sessionHash === active.record.sessionHash) {
+    return true;
+  }
+  if (state.kind === "denied") deps.sessions.revoke(state.token);
+  clearAdminCookie(req, res, deps);
+  sendAdminHtml(res, 403, renderForbiddenPage());
+  return false;
+}
+
+/**
  * `actorKey` панели в аудите: ключ идентичности самого администратора (§1.3).
  * @param active - сессия и админ.
  * @returns ключ вида `relay:default:<subjectId>`.
@@ -386,6 +417,7 @@ async function createInvite(
   const form = await readFormSafely(req, res, deps);
   if (form === undefined) return;
   if (!csrfValid(res, deps, active, form)) return;
+  if (!adminRightsCurrent(req, res, deps, active)) return;
   const ttlDaysRaw = firstValue(form, "ttlDays").trim();
   let ttlMs: number | undefined;
   if (ttlDaysRaw !== "") {
@@ -443,6 +475,7 @@ async function revokeInvite(
   const form = await readFormSafely(req, res, deps);
   if (form === undefined) return;
   if (!csrfValid(res, deps, active, form)) return;
+  if (!adminRightsCurrent(req, res, deps, active)) return;
   const outcome = deps.service.revokeInvite(inviteId, panelActor(active));
   if (!outcome.ok) {
     sendNotFound(res, errorMessage(outcome.error));
@@ -601,6 +634,7 @@ async function handleUserAction(
   const form = await readFormSafely(req, res, deps);
   if (form === undefined) return;
   if (!csrfValid(res, deps, active, form)) return;
+  if (!adminRightsCurrent(req, res, deps, active)) return;
   if (action === "profile") {
     saveProfile(res, deps, active, userId, form);
     return;

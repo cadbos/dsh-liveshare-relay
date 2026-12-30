@@ -22,7 +22,12 @@ import { createLogger, type Logger } from "./log/index.js";
 import { AdminService } from "./admin/service.js";
 import { AltAuthRegistry, buildAltAuthMethods } from "./auth/alt/registry.js";
 import { AltAuthService, type AltAuthDeps } from "./auth/alt/service.js";
-import { routeAltAuth, type AltAuthRouteDeps } from "./auth/alt/routes.js";
+import {
+  CHALLENGE_RATE_LIMIT_MAX,
+  CHALLENGE_RATE_LIMIT_WINDOW_MS,
+  routeAltAuth,
+  type AltAuthRouteDeps,
+} from "./auth/alt/routes.js";
 import { routeAdmin, type AdminDeps } from "./admin/endpoints.js";
 import { routeRegister, type RegisterDeps } from "./admin/register.js";
 import { routeAdminUi } from "./admin/ui/routes.js";
@@ -113,6 +118,8 @@ export interface Relay {
   readonly limiter: RateLimiter;
   /** 限速器 отклонённых watch-only кадров; тоже чистится по таймеру. */
   readonly denyLimiter: RateLimiter;
+  /** Квота выдачи ALT-challenge: чистится тем же таймером. */
+  readonly challengeLimiter: RateLimiter;
   readonly authService: OwnerAuthService;
   readonly tunnel: TunnelManager;
   readonly streams: StreamTracker;
@@ -190,6 +197,11 @@ export function createRelay(config: RelayConfig): Relay {
   const denyLimiter = new RateLimiter(
     config.deniedFrameMaxAttempts,
     config.deniedFrameWindowMs,
+  );
+  // Квота выдачи ALT-challenge: анонимный запрос пишет строку в `auth_challenges`.
+  const challengeLimiter = new RateLimiter(
+    CHALLENGE_RATE_LIMIT_MAX,
+    CHALLENGE_RATE_LIMIT_WINDOW_MS,
   );
   const tunnel = new TunnelManager(logger);
   const streams = new StreamTracker(
@@ -272,6 +284,7 @@ export function createRelay(config: RelayConfig): Relay {
     sessions,
     users: stores.users,
     limiter: loginLimiter,
+    challengeLimiter,
     trustProxy: config.trustProxy,
     publicUrl: config.publicUrl,
     maxBodyBytes: config.maxRequestBodyBytes,
@@ -879,6 +892,7 @@ export function createRelay(config: RelayConfig): Relay {
     sessions,
     limiter: loginLimiter,
     denyLimiter,
+    challengeLimiter,
     authService,
     tunnel,
     streams,
@@ -1075,6 +1089,7 @@ export async function main(): Promise<void> {
     relay.sessions.prune(now);
     relay.limiter.prune(now);
     relay.denyLimiter.prune(now);
+    relay.challengeLimiter.prune(now);
     relay.authService.prune(now);
     relay.stores.sessions.prune(now);
     // Терминальные приглашения живут ограниченный срок (история в панели), но не вечно.

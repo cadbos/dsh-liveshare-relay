@@ -25,7 +25,7 @@ import {
   nostrAltAuthMethod,
   type NostrEventFields,
 } from "../src/auth/alt/nostr.js";
-import { ALT_AUTH_ERRORS } from "../src/auth/alt/routes.js";
+import { ALT_AUTH_ERRORS, CHALLENGE_RATE_LIMIT_MAX } from "../src/auth/alt/routes.js";
 import { renderAltAuthBlock, renderAltAuthScript } from "../src/auth/alt/client.js";
 import { hashPassword } from "../src/auth/users.js";
 import { hashToken } from "../src/store/index.js";
@@ -1281,6 +1281,16 @@ describe("alt-auth: конфигурация RELAY_AUTH_METHODS", () => {
       );
       expect(verify.status).toBe(409);
       expect(errorOf(verify)).toBe("method-unavailable");
+      // `/__liveshare/auth/start` — маршрут старого входа по паролю: он не
+      // перехватывается ALT-контуром и отдаёт прежний 302 на страницу входа.
+      const start = await fetch(
+        `${running.baseUrl}/__liveshare/auth/start?returnTo=%2F`,
+        { redirect: "manual" },
+      );
+      expect(start.status).toBe(302);
+      expect(start.headers.get("location") ?? "").toContain(
+        "/__liveshare/viewer-login",
+      );
     } finally {
       await running.relay.close();
       rmSync(running.dir, { recursive: true, force: true });
@@ -1324,6 +1334,37 @@ describe("alt-auth: лимитер", () => {
       );
       expect(blocked.status).toBe(429);
       expect(errorOf(blocked)).toBe("rate-limited");
+    } finally {
+      await running.relay.close();
+      rmSync(running.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("квота challenge: каждый запрос пишет строку в auth_challenges, поэтому после лимита — 429", async () => {
+    const running = await startRelay();
+    try {
+      const challenge = (): Promise<Response> =>
+        fetch(`${running.baseUrl}/__liveshare/auth/nostr/challenge`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ purpose: "login", scope: "viewer" }),
+        });
+      for (let attempt = 0; attempt < CHALLENGE_RATE_LIMIT_MAX; attempt += 1) {
+        const response = await challenge();
+        expect(response.status).toBe(200);
+      }
+      // Логин-лимитер не тронут: он считает только неудачные verify.
+      expect(running.relay.limiter.isBlocked("127.0.0.1", Date.now())).toBe(false);
+      const limited = await challenge();
+      expect(limited.status).toBe(429);
+      expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
+      expect((await limited.json()) as unknown).toEqual({ error: "rate-limited" });
+      // Квота challenge не мешает обычному входу по паролю: свой счётчик.
+      const viewerLogin = await fetch(
+        `${running.baseUrl}/__liveshare/auth/start?returnTo=%2F`,
+        { redirect: "manual" },
+      );
+      expect(viewerLogin.status).toBe(302);
     } finally {
       await running.relay.close();
       rmSync(running.dir, { recursive: true, force: true });
@@ -1381,6 +1422,20 @@ describe("alt-auth: клиентская разметка", () => {
     // Тексты ошибок берутся из того же словаря, что и на сервере.
     expect(script).toContain(ALT_AUTH_ERRORS["proof-invalid"].message);
     expect(script).toContain(ALT_AUTH_ERRORS["rate-limited"].message);
+  });
+
+  it("скрипт подписывает challenge одним signEvent: без WebCrypto и без поиска полей по всему документу", () => {
+    const script = renderAltAuthScript();
+    // NIP-07: расширение само считает id и pubkey — странице это не нужно, а
+    // `crypto.subtle` вне HTTPS вообще недоступен.
+    expect(script).toContain("window.nostr.signEvent(");
+    expect(script).not.toContain("crypto.subtle");
+    expect(script).not.toContain("getPublicKey");
+    expect(script).not.toContain("TextEncoder");
+    // Поля регистрации берутся из формы логина, а не из всего документа.
+    expect(script).toContain("login.form");
+    expect(script).toContain("root.querySelectorAll");
+    expect(script).toContain("root.querySelector");
   });
 });
 

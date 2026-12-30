@@ -135,55 +135,30 @@ export const ALT_AUTH_CLIENT_SCRIPT = `(function () {
       });
     });
   }
-  function toHex(buffer) {
-    var bytes = new Uint8Array(buffer);
-    var out = "";
-    for (var i = 0; i < bytes.length; i += 1) {
-      out += bytes[i].toString(16).padStart(2, "0");
-    }
-    return out;
-  }
-  function eventId(event) {
-    var payload = JSON.stringify([
-      0,
-      event.pubkey,
-      event.created_at,
-      event.kind,
-      event.tags,
-      event.content
-    ]);
-    return crypto.subtle
-      .digest("SHA-256", new TextEncoder().encode(payload))
-      .then(toHex);
-  }
   function signChallenge(challenge) {
-    var nostr = window.nostr;
-    return Promise.resolve(nostr.getPublicKey()).then(function (pubkey) {
-      var event = {
-        kind: 22242,
-        content: "",
-        tags: [["relay", challenge.relay], ["challenge", challenge.nonce]],
-        created_at: Math.floor(Date.now() / 1000),
-        pubkey: String(pubkey).toLowerCase()
-      };
-      return eventId(event).then(function (id) {
-        event.id = id;
-        return nostr.signEvent(event);
-      });
-    });
+    // NIP-07: signEvent сам добавляет id, pubkey и sig; хеш события считается
+    // в расширении, а не в странице (WebCrypto вне HTTPS недоступен).
+    return Promise.resolve(window.nostr.signEvent({
+      kind: 22242,
+      content: "",
+      tags: [["relay", challenge.relay], ["challenge", challenge.nonce]],
+      created_at: Math.floor(Date.now() / 1000)
+    }));
   }
   function showMessage(container, text) {
     var node = container.querySelector("[data-alt-auth-message]");
     if (node) node.textContent = text;
   }
   function registerFields() {
+    // Поля берутся из формы регистрации, а не из всего документа.
+    var login = document.querySelector('input[name="login"]');
+    var root = (login && login.form) || document;
     var roles = [];
-    var boxes = document.querySelectorAll('input[name="roles"]');
+    var boxes = root.querySelectorAll('input[name="roles"]');
     for (var i = 0; i < boxes.length; i += 1) {
       if (boxes[i].checked) roles.push(boxes[i].value);
     }
-    var login = document.querySelector('input[name="login"]');
-    var display = document.querySelector('input[name="displayName"]');
+    var display = root.querySelector('input[name="displayName"]');
     return {
       roles: roles,
       login: login ? login.value : "",

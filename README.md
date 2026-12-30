@@ -299,7 +299,7 @@ The flat ACL snapshot returned by `GET /__liveshare/requests` also carries the c
 dsh-liveshare-relay user add <id> [--password <p>] [--no-password] [--npub <npub|hex>] [--display-name <n>] [--role <role>...]
 dsh-liveshare-relay user remove <id>            # soft delete: the row, roles and password are kept
 dsh-liveshare-relay user restore <id>           # bring a soft-deleted account back
-dsh-liveshare-relay user purge <id> --force     # permanent delete (irreversible, needs --force)
+dsh-liveshare-relay user purge <id> --force     # permanent delete (irreversible, needs --force; also remove the entry from users.yaml)
 dsh-liveshare-relay user list [--deleted]       # active users / soft-deleted users
 dsh-liveshare-relay user reset-password <id> [--password <p>]
 dsh-liveshare-relay user set-role <id> --role <role> [--remove]
@@ -345,7 +345,10 @@ the panel's **Deleted** tab) brings it back with the same roles and password —
 required because the old sessions are gone. `subject_id` uniqueness spans deleted rows too, so a
 freed login cannot be re-registered and re-bound to someone else's old ACL entries: the account must
 be restored. `user purge <id> --force` is the irreversible hard delete (roles and credentials go with
-it); it is CLI-only and the panel never offers it. Invites are not tied to accounts, so deleting or
+it); it is CLI-only and the panel never offers it, and it prints a reminder that the row is gone for
+good. If the same login is still listed in `users.yaml`, the next start re-imports it as a new
+account (`bootstrapUsersFromYaml` skips only rows that still exist, soft-deleted ones included) — remove
+the entry from the file as well before purging. Invites are not tied to accounts, so deleting or
 restoring a user leaves pending invites untouched.
 
 ### Admin API
@@ -624,7 +627,10 @@ The challenge lives 5 minutes, is single-use and is bound to the browser by an H
 `relay_auth_nonce` cookie; failures answer one neutral code (`proof-invalid`, or `not-linked` for
 “no such key / deleted / disabled / banned”), so the endpoint cannot be used to enumerate accounts.
 `RELAY_LOGIN_MAX_ATTEMPTS` / `RELAY_LOGIN_WINDOW_MS` apply here too: a series of bad signatures ends
-in `429`. Changing `RELAY_PUBLIC_URL` invalidates challenges issued in the previous five minutes —
+in `429`. `challenge` is anonymous and writes a row to `auth_challenges`, so it has its own per-IP
+quota — 60 requests per minute (any request counts, malformed ones included); over the quota the
+endpoint answers `429` with `retry-after`; password sign-ins and `verify` requests are not counted
+against that quota. Changing `RELAY_PUBLIC_URL` invalidates challenges issued in the previous five minutes —
 the page simply asks for a new one.
 
 **Turning the method off.** Removing `nostr` from `RELAY_AUTH_METHODS` and restarting hides the

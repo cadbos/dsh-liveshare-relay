@@ -670,6 +670,51 @@ async function readFormSafely(
 }
 
 /**
+ * Прочитать форму действия и заново проверить сеанс, права и CSRF (§6.1).
+ *
+ * Порядок важен: `await` чтения тела отдаёт управление другим запросам, поэтому
+ * сеанс и права перепроверяются уже после чтения. Иначе действие формы
+ * применялось бы к устаревшему снимку: отозванный сеанс (сброс пароля, бан,
+ * `disable`) или только что забаненный аккаунт успел бы сохранить роли, профиль
+ * или отвязать ключ.
+ * @param req - запрос.
+ * @param res - ответ.
+ * @param deps - зависимости.
+ * @returns сеанс, пользователь и поля формы либо undefined (ответ отправлен).
+ */
+async function readFormWithSession(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: ProfileDeps,
+): Promise<
+  | { readonly active: ActiveProfile; readonly form: Record<string, string[]> }
+  | undefined
+> {
+  // Аноним и заблокированный аккаунт не должны доходить до чтения тела.
+  const initial = requireActive(req, res, deps);
+  if (initial === undefined) return undefined;
+  if (isBlocked(initial.user, deps)) {
+    sendHtml(res, 403, renderProfileBlocked());
+    return undefined;
+  }
+  const form = await readFormSafely(req, res, deps);
+  if (form === undefined) return undefined;
+  // Сеанс, аккаунт и его роли — заново: пока тело читалось, они могли измениться.
+  const active = requireActive(req, res, deps);
+  if (active === undefined) return undefined;
+  if (isBlocked(active.user, deps)) {
+    sendHtml(res, 403, renderProfileBlocked());
+    return undefined;
+  }
+  // CSRF проверяется до любого действия: форма без токена сеанса — 403 (§6.1).
+  if (!deps.sessions.verifyCsrf(active.record, firstValue(form, "csrf"))) {
+    sendHtml(res, 403, renderForbidden());
+    return undefined;
+  }
+  return { active, form };
+}
+
+/**
  * Перерисовать страницу профиля с ошибкой формы.
  * @param res - ответ.
  * @param deps - зависимости.
@@ -713,19 +758,10 @@ async function handleSubmit(
   res: ServerResponse,
   deps: ProfileDeps,
 ): Promise<void> {
-  const active = requireActive(req, res, deps);
-  if (active === undefined) return;
-  if (isBlocked(active.user, deps)) {
-    sendHtml(res, 403, renderProfileBlocked());
-    return;
-  }
-  const form = await readFormSafely(req, res, deps);
-  if (form === undefined) return;
-  // CSRF проверяется до любого действия: форма без токена сеанса — 403 (§6.1).
-  if (!deps.sessions.verifyCsrf(active.record, firstValue(form, "csrf"))) {
-    sendHtml(res, 403, renderForbidden());
-    return;
-  }
+  // Форма читается с перепроверкой сеанса и CSRF после `await` (§6.1).
+  const submission = await readFormWithSession(req, res, deps);
+  if (submission === undefined) return;
+  const { active, form } = submission;
   const action = firstValue(form, "action");
   if (action === "profile") {
     saveProfile(req, res, deps, active, form);
@@ -863,17 +899,29 @@ async function changePassword(
     return;
   }
   deps.limiter.recordSuccess(ip);
+  const nextHash = await hashPassword(next);
+  // Пока считался scrypt, сеанс могли отозвать (сброс пароля, бан, `disable`), а
+  // аккаунт — заблокировать: пароль меняется только по-прежнему живому сеансу.
+  const fresh = requireActive(req, res, deps);
+  if (fresh === undefined) return;
+  if (isBlocked(fresh.user, deps)) {
+    sendHtml(res, 403, renderProfileBlocked());
+    return;
+  }
   // Аккаунт могли удалить, пока форма отправлялась: `setPasswordHash` вернёт false.
-  if (
-    !deps.users.setPasswordHash(user.userId, await hashPassword(next), now)
-  ) {
+  if (!deps.users.setPasswordHash(fresh.user.userId, nextHash, now)) {
     redirectToLogin(req, res, deps);
     return;
   }
-  deps.sessions.revokeUser(user.userId);
-  const issued = deps.sessions.issue(user.userId, active.scope, now);
-  setSessionCookie(req, res, deps, active.scope, issued.token, issued.expiresAt);
-  recordAudit(deps, "user.password.changed", `user=${user.userId}`, user);
+  deps.sessions.revokeUser(fresh.user.userId);
+  const issued = deps.sessions.issue(fresh.user.userId, fresh.scope, now);
+  setSessionCookie(req, res, deps, fresh.scope, issued.token, issued.expiresAt);
+  recordAudit(
+    deps,
+    "user.password.changed",
+    `user=${fresh.user.userId}`,
+    fresh.user,
+  );
   sendRedirect(res, 303, `${PROFILE_PATH}?saved=password`);
 }
 
@@ -991,18 +1039,10 @@ async function handleUnlinkKey(
   res: ServerResponse,
   deps: ProfileDeps,
 ): Promise<void> {
-  const active = requireActive(req, res, deps);
-  if (active === undefined) return;
-  if (isBlocked(active.user, deps)) {
-    sendHtml(res, 403, renderProfileBlocked());
-    return;
-  }
-  const form = await readFormSafely(req, res, deps);
-  if (form === undefined) return;
-  if (!deps.sessions.verifyCsrf(active.record, firstValue(form, "csrf"))) {
-    sendHtml(res, 403, renderForbidden());
-    return;
-  }
+  // Форма читается с перепроверкой сеанса и CSRF после `await` (§6.1).
+  const submission = await readFormWithSession(req, res, deps);
+  if (submission === undefined) return;
+  const { active, form } = submission;
   const method = firstValue(form, "method");
   const outcome = deps.admin.unlinkAltIdentity(
     active.user.userId,
@@ -1060,10 +1100,14 @@ async function handleLogout(
   res: ServerResponse,
   deps: ProfileDeps,
 ): Promise<void> {
-  const active = requireActive(req, res, deps);
-  if (active === undefined) return;
+  const initial = requireActive(req, res, deps);
+  if (initial === undefined) return;
   const form = await readFormSafely(req, res, deps);
   if (form === undefined) return;
+  // Сеанс могли отозвать, пока читалось тело: выходить уже не из чего — тогда
+  // `requireActive` сам чистит cookie и уводит на вход.
+  const active = requireActive(req, res, deps);
+  if (active === undefined) return;
   if (!deps.sessions.verifyCsrf(active.record, firstValue(form, "csrf"))) {
     sendHtml(res, 403, renderForbidden());
     return;
