@@ -34,6 +34,13 @@ users:
     subjectId: bob
     displayName: Bob
     password: scrypt$<salt>$<hash>
+    # Optional: link a Nostr public key (npub1… or 64 hex characters) when this
+    # account is created by the import (method `nostr`; needs
+    # RELAY_AUTH_METHODS=nostr to actually sign in with it — a link made while
+    # the method is off sleeps until it is on). Only a NEW account gets the
+    # link: existing rows are never overwritten, like the rest of the fields.
+    # `user export` writes the key back as npub1….
+    # nostrPubkey: npub1…
     roles:
       - viewer
 

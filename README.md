@@ -56,6 +56,9 @@ no anonymous viewer path.
 - Optional structured logging, disabled by default, with secret redaction.
 - Pluggable authentication: `local-password` today, with a documented provider contract reserved
   for OIDC/Keycloak, WebAuthn, magic-link and mTLS.
+- Optional key-based sign-in (Nostr, NIP-07 browser signer, `RELAY_AUTH_METHODS=nostr`): the browser
+  signs a one-time challenge and the relay verifies the signature (`secp256k1.schnorr`) — no
+  password, and the private key never leaves the browser.
 
 ## Requirements
 
@@ -150,6 +153,7 @@ HTTP.
 | `RELAY_LOG_DEST` | no | `stderr` | `stdout`, `stderr`, or a file path. |
 | `RELAY_LOG_INCLUDE_META` | no | `true` | Include request context (ip, userId, shareId). |
 | `RELAY_AUTH_PROVIDERS` | no | `local-password` | Enabled auth provider ids. |
+| `RELAY_AUTH_METHODS` | no | — (empty = off) | Comma-separated **alternative** sign-in methods: sign-in with a key the user owns (challenge–response, no password). Currently `nostr`. A method works only when listed here explicitly; an unknown id stops the start, and `nostr` requires a non-empty `RELAY_PUBLIC_URL` (the signed message carries the relay address — use the external `https://` URL). See “Sign in with Nostr” below. |
 
 ## User store and roles
 
@@ -196,6 +200,15 @@ honours it. Exported scalars are written as plain values when safe and as JSON s
 a `displayName` with spaces round-trips. The merge runs in a single transaction. A malformed file
 stops the start only while the user table is empty; with an existing table the error is logged
 (`users.import.failed`) and the relay keeps serving from the database.
+
+A user entry may also carry `nostrPubkey: npub1…` (64 hex characters are accepted too): a public key
+of a Nostr identity to link on import (`user_auth_methods`, method `nostr`). The link is created in
+the same transaction as the new account and **only for a new user** — existing rows are never
+overwritten, like any other field. The key must be free on the relay (a key already linked to another
+account makes the record skipped with a warning) and is validated at import: a malformed key stops
+the start while the user table is empty and skips the record with a warning otherwise. Linking to a
+method that is disabled in `RELAY_AUTH_METHODS` is allowed — the link sleeps until the method is
+enabled. `user export` writes the key back in the `npub1…` form.
 
 ### Share policy: interactive vs watch-only
 
@@ -283,7 +296,7 @@ The flat ACL snapshot returned by `GET /__liveshare/requests` also carries the c
 ### User CLI
 
 ```sh
-dsh-liveshare-relay user add <id> [--password <p>] [--no-password] [--display-name <n>] [--role <role>...]
+dsh-liveshare-relay user add <id> [--password <p>] [--no-password] [--npub <npub|hex>] [--display-name <n>] [--role <role>...]
 dsh-liveshare-relay user remove <id>            # soft delete: the row, roles and password are kept
 dsh-liveshare-relay user restore <id>           # bring a soft-deleted account back
 dsh-liveshare-relay user purge <id> --force     # permanent delete (irreversible, needs --force)
@@ -297,6 +310,9 @@ dsh-liveshare-relay user invites                     # list invites: id, created
 dsh-liveshare-relay user invite-revoke <inviteId>    # revoke a pending invite
 dsh-liveshare-relay user import <path>
 dsh-liveshare-relay user export <path>
+dsh-liveshare-relay user bind <id> <npub|hex> [--method nostr]    # link a sign-in key
+dsh-liveshare-relay user unbind <id> <npub|hex> [--method nostr]  # unlink a sign-in key
+dsh-liveshare-relay user methods <id>            # password: set|not set + linked keys
 dsh-liveshare-relay share set-policy <shareId> watch-only|interactive
 dsh-liveshare-relay share show-policy <shareId>
 ```
@@ -309,6 +325,15 @@ offers that role any more. The CLI refuses to remove, disable, ban or demote the
 can still authorize a host (`owner`) or administer the relay (`admin`). Holders are counted by
 capability among **active** accounts: a disabled or banned account does not count, so the only
 working owner cannot be disabled, banned or deleted even if other owner rows exist.
+
+`--npub` (or `user bind`) links a Nostr public key to the account; with `--npub` and no `--password`
+no password is generated at all — the account is activated by the key. `user bind`/`user unbind`
+accept `npub1…` or hex and print the canonical `npub1…`; a method known to the build may be linked
+even while it is disabled in `RELAY_AUTH_METHODS` (the link sleeps until the method is enabled).
+`user unbind` refuses to remove the last sign-in method of an account without a password
+(`last-credential`). `user methods <id>` prints `password: set|not set` and then one line per linked
+key (`method`, `npub1…`, linked, last used). `user import` links `nostrPubkey` from the file and
+`user export` writes it back as `npub1…`.
 
 ### Soft deletion and restore
 
@@ -347,6 +372,9 @@ retention period).
 | `POST` | `/__liveshare/admin/users/:id/restore` | Restore a soft-deleted user |
 | `POST` | `/__liveshare/admin/users/:id/password` | Reset (or set) the password — sessions are revoked |
 | `PUT` | `/__liveshare/admin/users/:id/roles` | Replace the role set |
+| `GET` | `/__liveshare/admin/users/:id/auth-methods` | Sign-in methods: `{password, methods}` |
+| `POST` | `/__liveshare/admin/users/:id/auth-methods` | Link a key (`{method, externalId}`; `npub` or hex), answers the canonical hex |
+| `DELETE` | `/__liveshare/admin/users/:id/auth-methods` | Unlink a key (`{method, externalId}`) |
 | `POST` | `/__liveshare/admin/invites` | Issue an invite link (`{ttlMs?}`; the URL is returned once) |
 | `GET` | `/__liveshare/admin/invites` | List invites with status and `usedBy` (no tokens) |
 | `DELETE` | `/__liveshare/admin/invites/:inviteId` | Revoke a pending invite |
@@ -356,6 +384,14 @@ retention period).
 
 The panel below is a **separate contour** with its own login and its own cookie; the token API and
 the panel share the service, the guards and the audit, not the credentials.
+
+`POST /__liveshare/admin/users` accepts an optional `authMethods: [{method, externalId}]` (with
+`externalId` as `npub1…` or hex): the bindings are created in the same transaction as the account, so
+the password may be omitted and the account is activated right away. User objects in responses carry
+`hasPassword`, `authMethods` and `pendingActivation` (`true` only while the account has neither a
+password nor a linked key). `POST`/`DELETE …/auth-methods` answer `invalid-external-id` (`400`),
+`method-unavailable` (`409`), `external-id-taken` (`409`), `auth-method-not-found` (`404`) and
+`last-credential` (`409`), exactly like the panel and the CLI.
 
 ### Logging
 
@@ -374,6 +410,11 @@ available. Reserved ids for future providers — `oidc`, `webauthn`, `magic-link
 registered as stubs and report `provider-unavailable` until implemented. The provider contract is
 documented in `src/auth/providers/types.ts`.
 
+Signing in with a key the user owns is a **separate contour**, not a provider: the contract above is
+one-step and needs the login up front, while a key identifies the account by itself and takes two
+steps (challenge, then signature). It lives in `src/auth/alt/*` and is enabled by
+`RELAY_AUTH_METHODS` — see “Sign in with Nostr” below.
+
 ## Identifiers
 
 A login (`userId`) and its `subjectId` follow one rule:
@@ -385,7 +426,10 @@ spaces and non-ASCII are rejected on purpose: the ACL key is built as `relay:def
 and separators inside an identifier would make it ambiguous.
 
 - `subjectId` always equals the login for new accounts (registration, CLI `user add`, JSON API); the
-  `subjectId` field in `users.yaml` stays for compatibility and for importing existing data.
+  `subjectId` field in `users.yaml` stays for compatibility and for importing existing data. A
+  key-activated account is no exception: the public key does not affect `subjectId`, so linking,
+  unlinking or replacing a key never changes `relay:default:<subjectId>` and never breaks the access
+  it was granted.
 - `subjectId` is unique across the whole table — soft-deleted rows included — and is set once:
   `PATCH` rejects `subjectId`, and the panel shows it read-only. Reusing a freed identifier would
   silently re-bind old `relay:default:<subjectId>` ACL entries to another person; the account has to
@@ -406,7 +450,10 @@ turns it on; while it is `false` the whole prefix answers `404` for everyone, ad
   `admin` role grants nothing in the JSON admin API — that one stays token-only.
 - **Sign-in**: the login form authenticates through the `local-password` provider (the same one as
   owner/viewer login, with the same `RELAY_LOGIN_MAX_ATTEMPTS` limiter), so keep `local-password` in
-  `RELAY_AUTH_PROVIDERS`. Right credentials without the `admin` role get `403` and no cookie.
+  `RELAY_AUTH_PROVIDERS`. Right credentials without the `admin` role get `403` and no cookie. When an
+  alternative method is enabled (`RELAY_AUTH_METHODS=nostr`) the login page also shows a **Sign in
+  with Nostr** button below the password form; an account without the `admin` role gets `not-allowed`
+  (`403`) and no session, exactly like a wrong password.
 - **What is there**:
   - the user list (`/__liveshare/admin-ui/`): `Active` / `Deleted` tabs, `?q=` search over login,
     subject id and display name, columns Login, Display name, Roles, Status, Created, and status
@@ -416,7 +463,8 @@ turns it on; while it is `false` the whole prefix answers `404` for everyone, ad
     with `pending` / `used` / `revoked` / `expired` tabs and **Revoke**;
   - the user card (`/__liveshare/admin-ui/users/:id`): roles, display name, Disable/Enable,
     Reset/Set password, soft Delete with a confirmation checkbox and **Restore** for a deleted
-    account, the "Connect your DSH" block for owners and a link to the audit log;
+    account, **Sign-in methods** (password `set`/`not set`, linked keys with `npub1…`, the **Link
+    key** form and **Unlink**), the "Connect your DSH" block for owners and a link to the audit log;
   - the audit page (`/__liveshare/admin-ui/audit`): the last 100 events, filterable by `?user=<id>`.
 - **What is not there**: the panel does not create accounts. Accounts appear through an invite link
   (the next section) or an operator path (CLI `user add`, JSON API `POST /__liveshare/admin/users`),
@@ -428,6 +476,12 @@ turns it on; while it is `false` the whole prefix answers `404` for everyone, ad
   `no-referrer`; the actor in the audit log is the admin's own key `relay:default:<subjectId>`.
 - **Losing the role**: removing `admin` from a signed-in account takes effect on the very next
   request — the panel answers `403`, clears the cookie and revokes the session.
+- **Sign-in methods** (the card block): the administrator links a key by `npub1…` or hex **without a
+  signature** — like a manual password reset, the owner of the key still has to sign a challenge to
+  get in, and every link and unlink is written to the audit log (`admin.user.auth.link` /
+  `admin.user.auth.unlink`). Linking to a method that is disabled in `RELAY_AUTH_METHODS` is allowed
+  and marked “method … is not enabled”. **Unlink** refuses to remove the last credential of an
+  account without a password (`last-credential`). For a deleted account the block is read-only.
 
 ## Invitations and registration
 
@@ -463,6 +517,12 @@ invite is issued and the answer is `Set RELAY_PUBLIC_URL to issue invite links`.
   account is created in the transaction that consumes the invite.
 - **Success** issues a `relay_viewer_session` cookie and redirects to `/__liveshare/profile?welcome=1`,
   where the new account sees the banner and, with `owner`, the DSH setup block.
+- **Activating with a key** (when an alternative method is enabled): the page shows an *or activate
+  with a key* block with **Activate with Nostr** next to the password form — the user chooses one of
+  the two. No password is set in that case; the login comes from the form (if the field is left
+  empty the relay generates `u-…` and shows it on the profile page), `displayName` defaults to the
+  login and the roles come from the same checkboxes. The invite is consumed in the same transaction
+  that creates the account and links the key.
 
 ## Self-service profile
 
@@ -479,10 +539,81 @@ does not depend on `RELAY_ADMIN_UI_ENABLED`.
   anybody. Removing `owner` requires ticking the confirmation checkbox; the role set cannot be made
   empty. `admin` and `banned` are neither shown nor changed, and the deprecated `watch-only` role is
   listed (with a **Remove** button) only while the account still has it.
+- **Sign-in methods** — the list of what the account signs in with: `Password` (`set` / `not set`)
+  and every linked key (`Nostr`, `npub1…`, linked, last used) with an **Unlink** button, plus a **Link
+  <label>** button for every enabled method that is not linked yet. Linking proves possession of the
+  key by a signature (see “Sign in with Nostr” below), so a key cannot be attached by typing its `npub`
+  here;
+  an administrator does that in the panel. The last sign-in method of an account without a password
+  cannot be unlinked (`last-credential`: “Add a password or another key before unlinking the last
+  one.”). The block appears only when at least one method is enabled or the account already has
+  links, so a disabled method never hides something that has to be unlinked. Success flashes
+  `?linked=<method>` / `?unlinked=1`; unlinking revokes every session and issues a fresh cookie for
+  the current device, exactly like a password change.
 - **Sign out** revokes every session of the account and clears all three session cookies.
 - Changes are audited with the user's own key `relay:default:<subjectId>`: `user.profile.update`,
-  `user.password.changed`, `user.profile.roles`, `user.sessions.revoked`.
+  `user.password.changed`, `user.profile.roles`, `user.sessions.revoked`, `user.auth.link`,
+  `user.auth.unlink`.
 - The page shows nothing about other accounts: no user list, no shares, no invites.
+
+## Sign in with Nostr
+
+Besides login + password the relay can let a user sign in with a key they own: the browser asks a
+Nostr signer extension to sign a one-time challenge and the relay verifies the signature. The private
+key never reaches the relay — it receives only the signed event (`kind 22242`, NIP-42 shape) and
+checks it with `secp256k1.schnorr` (BIP-340).
+
+**Enable it.** Nothing is on by default:
+
+```sh
+RELAY_AUTH_METHODS=nostr
+RELAY_PUBLIC_URL=https://relay.example.com
+```
+
+`RELAY_AUTH_METHODS` is the only switch: a method is enabled only by listing its id (currently
+`nostr`) and an unknown id stops the start. `nostr` also needs `RELAY_PUBLIC_URL` — the signed
+message carries the relay address (`relay` tag), so without it no challenge can be verified; use the
+external `https://` URL. While the method is off the sign-in endpoints answer `method-unavailable`
+(`409`) and no page shows a button.
+
+**What the user sees.** A separator `or` and a **Sign in with Nostr** button under the password form
+on `/__liveshare/owner-login`, `/__liveshare/viewer-login` and `/__liveshare/admin-ui/login` (the
+admin page still requires the `admin` role, exactly as with a password), and **Activate with Nostr**
+on `/__liveshare/register` (see “Invitations and registration”). The button needs a NIP-07 signer
+extension (nos2x, Alby, …): without `window.nostr` the hint under it says which extension to install
+and no request is made.
+
+**Linking a key.** An account may hold several keys, and a key belongs to exactly one account:
+
+- the user links it in the profile (**Link Nostr**, see “Self-service profile”) — the flow proves
+  possession of the key by a signature;
+- an administrator links it in the panel's **Sign-in methods** block, or with
+  `dsh-liveshare-relay user bind <id> <npub|hex>` — without a signature, in the audit log;
+- a new account can be created with the key: by an invite link activated with **Activate with
+  Nostr**, or by `user add --npub …`, `users.yaml` `nostrPubkey`, or JSON API
+  `POST /__liveshare/admin/users` with `authMethods`.
+
+**Unlinking.** `Unlink` (panel, profile), `user unbind` or `DELETE …/auth-methods` removes a link; the
+last sign-in method of an account without a password cannot be removed (`last-credential`) — add a
+password or another key first. Unlinking revokes the account's sessions, because a stale session
+would otherwise outlive the credential that created it. A key may be linked while the method is
+disabled in `RELAY_AUTH_METHODS`: the link sleeps until the method is enabled, and existing links of
+a disabled method stay visible so they can be unlinked.
+
+**What the relay stores and audits.** Only the public key (`user_auth_methods.external_id`, canonical
+hex, shown as `npub1…`); no private key, seed or `nsec` is ever accepted or logged. Audit events:
+`user.signin.alt` (`user=<id> method=nostr scope=<scope>`), `user.auth.link` / `user.auth.unlink`
+(by the user), `admin.user.auth.link` / `admin.user.auth.unlink` (by an administrator or the CLI).
+The challenge lives 5 minutes, is single-use and is bound to the browser by an HttpOnly
+`relay_auth_nonce` cookie; failures answer one neutral code (`proof-invalid`, or `not-linked` for
+“no such key / deleted / disabled / banned”), so the endpoint cannot be used to enumerate accounts.
+`RELAY_LOGIN_MAX_ATTEMPTS` / `RELAY_LOGIN_WINDOW_MS` apply here too: a series of bad signatures ends
+in `429`. Changing `RELAY_PUBLIC_URL` invalidates challenges issued in the previous five minutes —
+the page simply asks for a new one.
+
+**Turning the method off.** Removing `nostr` from `RELAY_AUTH_METHODS` and restarting hides the
+buttons and closes the endpoints; the links in `user_auth_methods` stay, and accounts with a password
+keep signing in as before.
 
 ## Connect your DSH
 

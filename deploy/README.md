@@ -146,7 +146,43 @@ same hint. The CLI reads the variable from its own environment, so run it as
 `RELAY_PUBLIC_URL=https://relay.example.com dsh-liveshare-relay user invite` if the shell
 does not have it.
 
-## 7. Verify
+## 7. Nostr sign-in (optional)
+
+Signing in with a key the user owns (a NIP-07 browser signer such as nos2x or Alby) is **off by
+default**. To turn it on, add two lines to `/etc/dsh-liveshare-relay/relay.env`:
+
+```sh
+RELAY_AUTH_METHODS=nostr
+# the signed message carries the relay address, so this must be the external https URL
+RELAY_PUBLIC_URL=https://relay.example.com
+```
+
+```sh
+sudo systemctl restart dsh-liveshare-relay
+curl -s https://relay.example.com/__liveshare/owner-login | grep -o "Sign in with Nostr"
+```
+
+The last command should print `Sign in with Nostr`: the button now appears under the password form on
+`/__liveshare/owner-login`, `/__liveshare/viewer-login` and `/__liveshare/admin-ui/login`, and
+**Activate with Nostr** shows up on invite registration pages. An empty `RELAY_AUTH_METHODS` (or no
+line at all) turns the buttons and the endpoints off again; an unknown method id, or `nostr` without
+`RELAY_PUBLIC_URL`, makes the relay refuse to start.
+
+Link a key for an existing account from the relay host (`npub1…` or hex):
+
+```sh
+dsh-liveshare-relay user bind <id> <npub|hex>
+dsh-liveshare-relay user methods <id>
+```
+
+or from the **Sign-in methods** block on the user card in the panel. Users can also link a key
+themselves in `/__liveshare/profile` with a signature from their signer.
+
+Changing `RELAY_PUBLIC_URL` invalidates the challenges issued in the previous five minutes (their
+`relay` tag no longer matches), so a sign-in started right before the change has to be retried — the
+page asks for a new challenge on the next click, nothing else breaks.
+
+## 8. Verify
 
 ```sh
 # health
