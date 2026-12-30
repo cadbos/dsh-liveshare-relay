@@ -120,6 +120,12 @@ The panel admits accounts holding the `admin` role: give one account that role i
 password sign-in uses the `local-password` provider, so keep it in `RELAY_AUTH_PROVIDERS`.
 The panel sends `x-frame-options: DENY` itself; the reverse proxy needs no extra headers.
 
+With the panel on, the relay checks at every start that it is reachable and complains on `stderr`
+even when logging is off: `relay: error: admin.ui.no-users: …` when the user table is empty and
+`relay: warn: admin.ui.no-admin: …` when no active account holds the `admin` role (a disabled,
+banned or deleted administrator does not count). Watch the first start after enabling the panel —
+`journalctl -u dsh-liveshare-relay -n 20` — and grant the role if the warning is there.
+
 Invite somebody:
 
 1. Open **Create invite link** (or `/__liveshare/admin-ui/invitations`), optionally fill
@@ -149,7 +155,17 @@ does not have it.
 ## 7. Nostr sign-in (optional)
 
 Signing in with a key the user owns (a NIP-07 browser signer such as nos2x or Alby) is **off by
-default**. To turn it on, add two lines to `/etc/dsh-liveshare-relay/relay.env`:
+default**.
+
+Nothing else has to be installed or connected: **no external Nostr relay or node is involved**. This
+relay plays the part of the Nostr relay in NIP-42 itself — it issues the challenge, verifies the
+Schnorr signature and expects its own address (`RELAY_PUBLIC_URL`) in the `relay` tag of the signed
+event (`kind 22242`). There is no `wss://` upstream, no `strfry` / `nostr-rs-relay` to deploy, and no
+outbound network access for sign-in. What a user needs is a browser extension with NIP-07 (nos2x,
+Alby, …): it keeps the key on their machine, answers as `window.nostr` and shows the relay's domain
+when it asks to sign.
+
+To turn it on, add two lines to `/etc/dsh-liveshare-relay/relay.env`:
 
 ```sh
 RELAY_AUTH_METHODS=nostr

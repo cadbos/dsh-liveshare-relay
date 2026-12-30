@@ -7,10 +7,16 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { hashToken } from "../src/store/index.js";
+import { hashToken, openStores, type Stores } from "../src/store/index.js";
 import { hashPassword } from "../src/auth/users.js";
 import { formatNostrExternalId } from "../src/auth/alt/nostr.js";
-import { createRelay, type Relay } from "../src/main.js";
+import type { UserRole } from "../src/auth/roles.js";
+import {
+  adminUiStartupWarnings,
+  createRelay,
+  reportStartupWarnings,
+  type Relay,
+} from "../src/main.js";
 import { loadConfig } from "../src/config/index.js";
 
 const PASSWORD = "user-password-123";
@@ -1198,5 +1204,167 @@ describe("админ-панель: способы входа (альт-вход)
     );
     expect(last.status).toBe(409);
     expect(await last.json()).toEqual({ error: "last-credential" });
+  });
+});
+
+describe("админ-панель: стартовые предупреждения (§9)", () => {
+  /** In-memory хранилища, открытые в тесте (закрываются в afterEach). */
+  let opened: Stores[];
+
+  beforeEach(() => {
+    opened = [];
+  });
+
+  afterEach(() => {
+    for (const stores of opened) stores.db.close();
+  });
+
+  /** Хранилище с заданным набором пользователей. */
+  function storesWith(
+    users: readonly {
+      readonly id: string;
+      readonly roles: readonly UserRole[];
+      readonly disabled?: boolean;
+      readonly deleted?: boolean;
+    }[],
+  ): Stores {
+    const stores = openStores(":memory:");
+    opened.push(stores);
+    const now = 1_000;
+    for (const user of users) {
+      stores.users.create({
+        userId: user.id,
+        subjectId: user.id,
+        displayName: user.id,
+        passwordHash: "scrypt$salt$hash",
+        roles: user.roles,
+        now,
+      });
+      if (user.disabled === true) {
+        stores.users.updateProfile(user.id, { disabled: true }, now);
+      }
+      if (user.deleted === true) stores.users.softDelete(user.id, now);
+    }
+    return stores;
+  }
+
+  /** Перехватить stderr на время вызова. */
+  function captureStderr(run: () => void): string {
+    const original = process.stderr.write;
+    let stderr = "";
+    process.stderr.write = ((chunk: unknown): boolean => {
+      stderr += String(chunk);
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      run();
+      return stderr;
+    } finally {
+      process.stderr.write = original;
+    }
+  }
+
+  it("панель выключена → предупреждений нет даже при пустой таблице", () => {
+    const stores = storesWith([]);
+    expect(
+      adminUiStartupWarnings({ adminUiEnabled: false, users: stores.users }),
+    ).toEqual([]);
+  });
+
+  it("пустая таблица пользователей → критическое admin.ui.no-users", () => {
+    const stores = storesWith([]);
+    expect(
+      adminUiStartupWarnings({ adminUiEnabled: true, users: stores.users }),
+    ).toEqual([
+      {
+        level: "error",
+        event: "admin.ui.no-users",
+        message:
+          "at least one user with the `admin` role is required; add one via `users.yaml` or `relay user add`",
+      },
+    ]);
+  });
+
+  it("нет активного администратора → admin.ui.no-admin", () => {
+    const stores = storesWith([
+      { id: "viewer1", roles: ["viewer"] },
+      { id: "owner1", roles: ["owner"] },
+    ]);
+    expect(
+      adminUiStartupWarnings({ adminUiEnabled: true, users: stores.users }),
+    ).toEqual([
+      {
+        level: "warn",
+        event: "admin.ui.no-admin",
+        message:
+          "no active user has the `admin` role; the web panel is unreachable until one is granted",
+      },
+    ]);
+  });
+
+  it("отключённый, забаненный и удалённый администратор предупреждение не снимают", () => {
+    const stores = storesWith([
+      { id: "off", roles: ["admin"], disabled: true },
+      { id: "banned", roles: ["admin", "banned"] },
+      { id: "gone", roles: ["admin"], deleted: true },
+    ]);
+    const warnings = adminUiStartupWarnings({
+      adminUiEnabled: true,
+      users: stores.users,
+    });
+    expect(warnings.map((warning) => warning.event)).toEqual(["admin.ui.no-admin"]);
+  });
+
+  it("активный администратор есть → предупреждений нет", () => {
+    const stores = storesWith([{ id: "admin1", roles: ["admin", "viewer"] }]);
+    expect(
+      adminUiStartupWarnings({ adminUiEnabled: true, users: stores.users }),
+    ).toEqual([]);
+  });
+
+  it("reportStartupWarnings: при выключенном логе пишет на stderr, при включённом — только в лог", () => {
+    const calls: string[] = [];
+    const logger = {
+      error: (event: string): void => {
+        calls.push(`error:${event}`);
+      },
+      warn: (event: string): void => {
+        calls.push(`warn:${event}`);
+      },
+    };
+    const stores = storesWith([]);
+    const warnings = adminUiStartupWarnings({
+      adminUiEnabled: true,
+      users: stores.users,
+    });
+
+    // Логирование по умолчанию выключено: предупреждение должно быть видно на stderr.
+    const offStderr = captureStderr(() => {
+      reportStartupWarnings(
+        {
+          config: { adminUiEnabled: true, log: { enabled: false } },
+          stores: { users: stores.users },
+          logger,
+        },
+        warnings,
+      );
+    });
+    expect(offStderr.startsWith("relay: error: admin.ui.no-users:")).toBe(true);
+    expect(calls).toEqual(["error:admin.ui.no-users"]);
+
+    // При включённом логе запись уходит в приёмник лога и в stderr не дублируется.
+    calls.length = 0;
+    const onStderr = captureStderr(() => {
+      reportStartupWarnings(
+        {
+          config: { adminUiEnabled: true, log: { enabled: true } },
+          stores: { users: stores.users },
+          logger,
+        },
+        warnings,
+      );
+    });
+    expect(onStderr).toBe("");
+    expect(calls).toEqual(["error:admin.ui.no-users"]);
   });
 });

@@ -12,6 +12,7 @@ import {
   hashToken,
   type ShareRegistrationResult,
   type Stores,
+  type UserStore,
 } from "./store/index.js";
 import { UserDirectory, UsersFileError } from "./auth/users.js";
 import { bootstrapUsersFromYaml } from "./auth/import.js";
@@ -905,6 +906,97 @@ export function createRelay(config: RelayConfig): Relay {
   };
 }
 
+/** Стартовое предупреждение: уровень, событие и текст сообщения (§9). */
+export interface StartupWarning {
+  readonly level: "error" | "warn";
+  readonly event: string;
+  readonly message: string;
+}
+
+/**
+ * Минимум, нужный стартовым предупреждениям: логгер, конфиг и пользователи.
+ *
+ * Структурный тип, а не `Relay`: так проверку можно вызвать в тестах без
+ * поднятия сервера и без всего остального хозяйства релея.
+ */
+export interface StartupWarningTarget {
+  readonly config: {
+    readonly adminUiEnabled: boolean;
+    readonly log: { readonly enabled: boolean };
+  };
+  readonly stores: {
+    readonly users: Pick<UserStore, "isEmpty" | "countActiveWithCapability">;
+  };
+  readonly logger: Pick<Logger, "error" | "warn">;
+}
+
+/**
+ * Проверить достижимость веб-панели администратора на старте (§9).
+ *
+ * Панель включается `RELAY_ADMIN_UI_ENABLED=true`, но войти в неё может только
+ * активный аккаунт с ролью `admin`: без такого аккаунта контур отвечает `403`
+ * всем и остаётся недостижимым. Проверка выполняется один раз на старте (после
+ * импорта `users.yaml`): пустая таблица пользователей — критическое
+ * предупреждение `admin.ui.no-users`, непустая без активного администратора —
+ * `admin.ui.no-admin`. Носители считаются по capability среди активных
+ * аккаунтов (`countActiveWithCapability`), поэтому отключённый или забаненный
+ * администратор панель не открывает и предупреждение не снимает.
+ * @param options - признак включённой панели и хранилище пользователей.
+ * @returns сработавшие предупреждения: пусто — панель выключена или всё в порядке.
+ */
+export function adminUiStartupWarnings(options: {
+  readonly adminUiEnabled: boolean;
+  readonly users: Pick<UserStore, "isEmpty" | "countActiveWithCapability">;
+}): StartupWarning[] {
+  if (!options.adminUiEnabled) return [];
+  if (options.users.isEmpty()) {
+    return [
+      {
+        level: "error",
+        event: "admin.ui.no-users",
+        message:
+          "at least one user with the `admin` role is required; add one via `users.yaml` or `relay user add`",
+      },
+    ];
+  }
+  if (options.users.countActiveWithCapability("canAdmin") === 0) {
+    return [
+      {
+        level: "warn",
+        event: "admin.ui.no-admin",
+        message:
+          "no active user has the `admin` role; the web panel is unreachable until one is granted",
+      },
+    ];
+  }
+  return [];
+}
+
+/**
+ * Вывести стартовое предупреждение в лог и — при выключенном логировании — на stderr.
+ *
+ * Логирование по умолчанию выключено (`RELAY_LOG_ENABLED=false`, логгер тогда
+ * no-op), а предупреждение о недостижимой панели нужно увидеть при первом же
+ * запуске: без этого строка тонула бы в пустом логе. Поэтому при выключенном
+ * логе она пишется в stderr напрямую (как ошибки конфигурации и `users.yaml`),
+ * а при включённом уходит в настроенный приёмник лога и в stderr не дублируется.
+ * @param target - логгер, конфиг и пользователи.
+ * @param warnings - предупреждения к выводу.
+ */
+export function reportStartupWarnings(
+  target: StartupWarningTarget,
+  warnings: readonly StartupWarning[],
+): void {
+  for (const warning of warnings) {
+    target.logger[warning.level](warning.event, warning.message);
+    if (!target.config.log.enabled) {
+      process.stderr.write(
+        `relay: ${warning.level}: ${warning.event}: ${warning.message}\n`,
+      );
+    }
+  }
+}
+
 function statusText(status: number): string {
   switch (status) {
     case 400:
@@ -957,12 +1049,24 @@ export async function main(): Promise<void> {
 
   const { host, port } = await relay.listen();
   relay.logger.info("relay.listening", `http://${host}:${String(port)}`);
+  const startupWarnings: StartupWarning[] = [];
   if (!config.publicUrl.startsWith("https://")) {
-    relay.logger.warn(
-      "relay.insecure-cookies",
-      "RELAY_PUBLIC_URL is not https, so session cookies are issued without the Secure flag",
-    );
+    startupWarnings.push({
+      level: "warn",
+      event: "relay.insecure-cookies",
+      message:
+        "RELAY_PUBLIC_URL is not https, so session cookies are issued without the Secure flag",
+    });
   }
+  // Панель включена, но войти в неё некому: без активного `admin` контур
+  // отвечает 403 всем (§9). Проверка один раз на старте, после импорта users.yaml.
+  startupWarnings.push(
+    ...adminUiStartupWarnings({
+      adminUiEnabled: config.adminUiEnabled,
+      users: relay.stores.users,
+    }),
+  );
+  reportStartupWarnings(relay, startupWarnings);
 
   // 定期清理：过期 session、授权码、限速空桶、审计保留期。
   // 不清理会让内存和数据库无限增长——第三方 relay 的 shares.json 就是这么烂掉的。

@@ -476,6 +476,14 @@ turns it on; while it is `false` the whole prefix answers `404` for everyone, ad
   `no-referrer`; the actor in the audit log is the admin's own key `relay:default:<subjectId>`.
 - **Losing the role**: removing `admin` from a signed-in account takes effect on the very next
   request — the panel answers `403`, clears the cookie and revokes the session.
+- **Startup checks**: with `RELAY_ADMIN_UI_ENABLED=true` the relay verifies on every start that the
+  panel is actually reachable. An empty user table logs a critical `admin.ui.no-users` (“at least one
+  user with the `admin` role is required; add one via `users.yaml` or `relay user add`”); a non-empty
+  table without an active account holding `canAdmin` logs `admin.ui.no-admin` (“no active user has
+  the `admin` role; the web panel is unreachable until one is granted”). A disabled, banned or
+  soft-deleted administrator does not count. With logging off (the default) both lines still go to
+  `stderr` as `relay: warn: admin.ui.no-admin: …` / `relay: error: admin.ui.no-users: …`, so the
+  problem is visible on the very first start.
 - **Sign-in methods** (the card block): the administrator links a key by `npub1…` or hex **without a
   signature** — like a manual password reset, the owner of the key still has to sign a challenge to
   get in, and every link and unlink is written to the audit log (`admin.user.auth.link` /
@@ -562,6 +570,14 @@ Besides login + password the relay can let a user sign in with a key they own: t
 Nostr signer extension to sign a one-time challenge and the relay verifies the signature. The private
 key never reaches the relay — it receives only the signed event (`kind 22242`, NIP-42 shape) and
 checks it with `secp256k1.schnorr` (BIP-340).
+
+**No external Nostr relay is needed.** This relay plays the role of the Nostr relay itself: it
+issues the challenge, verifies the signature and expects its own `RELAY_PUBLIC_URL` in the `relay`
+tag of the signed event. Nothing has to be connected — no public `wss://` relay, no self-hosted Nostr
+node — and the relay makes no outbound calls for sign-in. The user only needs a browser extension
+with NIP-07 (nos2x, Alby, …): it keeps the key on their machine, answers as `window.nostr` and shows
+the relay's domain when it asks to sign (which is why `RELAY_PUBLIC_URL` must be the real external
+URL).
 
 **Enable it.** Nothing is on by default:
 
