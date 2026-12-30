@@ -580,8 +580,9 @@ describe("share 分享者展示事实持久化（schema v2）", () => {
         user_version: number;
       };
       // Догоняем до текущей версии: v2 (shares.owner_display_name/dsh_version),
-      // v3 (users/user_roles), v4 (shares.policy), v5 (deleted_at/user_invites).
-      expect(row.user_version).toBe(5);
+      // v3 (users/user_roles), v4 (shares.policy), v5 (deleted_at/user_invites),
+      // v6 (user_auth_methods/auth_challenges).
+      expect(row.user_version).toBe(6);
       const read = migrated.shares.get("legacy-share");
       expect(read?.sessionTitle).toBe("Legacy");
       expect(read?.ownerDisplayName).toBeUndefined();
@@ -735,8 +736,8 @@ describe("migration 幂等性", () => {
       const row = second.db.prepare("PRAGMA user_version").get() as {
         user_version: number;
       };
-      // 当前 schema 版本（v5：users.deleted_at + idx_users_subject + user_invites）
-      expect(row.user_version).toBe(5);
+      // 当前 schema 版本（v6：v5 + user_auth_methods + auth_challenges）
+      expect(row.user_version).toBe(6);
       second.db.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -1165,7 +1166,8 @@ describe("миграция v4 → v5", () => {
         const version = upgraded.db.prepare("PRAGMA user_version").get() as {
           user_version: number;
         };
-        expect(version.user_version).toBe(5);
+        // Догоняем до текущей версии (v6): v5-артефакты на месте.
+        expect(version.user_version).toBe(6);
 
         const columns = upgraded.db
           .prepare("PRAGMA table_info(users)")
@@ -1639,5 +1641,358 @@ describe("InviteStore: consume", () => {
     expect(user?.roles).toEqual(["owner", "viewer"]);
     expect(user?.updatedAt).toBe(2_000);
     expect(stores.invites.getById("inv-1")?.usedBy).toBe("alice");
+  });
+});
+
+describe("миграция v5 → v6", () => {
+  it("создаёт user_auth_methods и auth_challenges, не меняя существующих пользователей", () => {
+    const dir = mkdtempSync(join(tmpdir(), "relay-mig-v6-"));
+    const path = join(dir, "test.db");
+    try {
+      // Собираем честную базу версии 5: фикстура v4 + миграция до текущей
+      // версии, затем убираем только v6-таблицы и откатываем номер версии.
+      const v4 = createV4Database(path);
+      v4.prepare(
+        `INSERT INTO users (user_id, subject_id, display_name, password_hash, provider_id, tenant_id, disabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run("alice", "alice", "Alice", "scrypt$a$b", "local", "default", 0, 1, 1);
+      v4.prepare("INSERT INTO user_roles (user_id, role) VALUES (?, ?)").run(
+        "alice",
+        "owner",
+      );
+      v4.close();
+
+      const upgraded = openStores(path);
+      upgraded.db.exec(`
+        DROP TABLE user_auth_methods;
+        DROP TABLE auth_challenges;
+        PRAGMA user_version = 5;
+      `);
+      upgraded.db.close();
+
+      const v6 = openStores(path);
+      try {
+        const version = v6.db
+          .prepare("PRAGMA user_version")
+          .get() as { user_version: number };
+        expect(version.user_version).toBe(6);
+
+        const tables = v6.db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+          .all() as { name: string }[];
+        const tableNames = tables.map((table) => table.name);
+        expect(tableNames).toContain("user_auth_methods");
+        expect(tableNames).toContain("auth_challenges");
+
+        const indexes = v6.db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+          .all() as { name: string }[];
+        const indexNames = indexes.map((index) => index.name);
+        expect(indexNames).toContain("idx_user_auth_methods_external");
+        expect(indexNames).toContain("idx_user_auth_methods_user");
+        expect(indexNames).toContain("idx_auth_challenges_expires");
+
+        // Существующий аккаунт не изменился: способ входа — только пароль.
+        const alice = v6.users.get("alice");
+        expect(alice?.roles).toEqual(["owner"]);
+        expect(alice?.passwordHash).toBe("scrypt$a$b");
+        expect(v6.users.hasCredential("alice")).toBe(true);
+        expect(v6.authMethods.listByUser("alice")).toEqual([]);
+
+        // Новые таблицы работают.
+        expect(v6.authMethods.link("alice", "nostr", "hex-a", 10)).toBe(
+          "created",
+        );
+        v6.authChallenges.create({
+          challengeId: "c1",
+          method: "nostr",
+          nonce: "n",
+          purpose: "login",
+          scope: "viewer",
+          createdAt: 1,
+          expiresAt: 100,
+        });
+        expect(v6.authChallenges.getById("c1")?.scope).toBe("viewer");
+      } finally {
+        v6.db.close();
+      }
+
+      // Повторное открытие идемпотентно: данные на месте, версия та же.
+      const again = openStores(path);
+      try {
+        const version = again.db
+          .prepare("PRAGMA user_version")
+          .get() as { user_version: number };
+        expect(version.user_version).toBe(6);
+        expect(again.authMethods.countByUser("alice")).toBe(1);
+      } finally {
+        again.db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("AuthMethodStore", () => {
+  /** Завести пользователя для тестов привязок. */
+  const createUser = (userId: string): void => {
+    stores.users.create({
+      userId,
+      subjectId: userId,
+      displayName: userId,
+      passwordHash: "scrypt$a$b",
+      roles: ["viewer"],
+      now: 1,
+    });
+  };
+
+  it("link: created → exists → conflict у другого аккаунта", () => {
+    createUser("alice");
+    createUser("bob");
+    expect(stores.authMethods.link("alice", "nostr", "hex-a", 100)).toBe(
+      "created",
+    );
+    // Та же пара — идемпотентно.
+    expect(stores.authMethods.link("alice", "nostr", "hex-a", 200)).toBe(
+      "exists",
+    );
+    // Ключ занят другим аккаунтом (уникальный индекс по (method, external_id)).
+    expect(stores.authMethods.link("bob", "nostr", "hex-a", 300)).toBe(
+      "conflict",
+    );
+    // Тот же external_id у другого метода — независимая привязка.
+    expect(stores.authMethods.link("bob", "other", "hex-a", 300)).toBe(
+      "created",
+    );
+    expect(stores.authMethods.link("alice", "nostr", "hex-b", 400)).toBe(
+      "created",
+    );
+
+    expect(stores.authMethods.countByUser("alice")).toBe(2);
+    expect(stores.authMethods.countByUser("bob")).toBe(1);
+    expect(
+      stores.authMethods.listByUser("alice").map((method) => method.externalId),
+    ).toEqual(["hex-a", "hex-b"]);
+    expect(stores.authMethods.findUserIdByExternalId("nostr", "hex-a")).toBe(
+      "alice",
+    );
+    expect(
+      stores.authMethods.findUserIdByExternalId("nostr", "hex-zzz"),
+    ).toBeUndefined();
+    expect(stores.authMethods.listMethodIds()).toEqual(["nostr", "other"]);
+  });
+
+  it("link к несуществующему пользователю нарушает внешний ключ", () => {
+    expect(() =>
+      stores.authMethods.link("ghost", "nostr", "hex-x", 10),
+    ).toThrow();
+    expect(
+      stores.authMethods.findUserIdByExternalId("nostr", "hex-x"),
+    ).toBeUndefined();
+  });
+
+  it("unlink и touchLastUsed", () => {
+    createUser("alice");
+    stores.authMethods.link("alice", "nostr", "hex-a", 100);
+    expect(
+      stores.authMethods.listByUser("alice")[0]?.lastUsedAt,
+    ).toBeUndefined();
+    stores.authMethods.touchLastUsed("alice", "nostr", "hex-a", 555);
+    expect(stores.authMethods.listByUser("alice")[0]?.lastUsedAt).toBe(555);
+
+    expect(stores.authMethods.unlink("alice", "nostr", "hex-a")).toBe(true);
+    expect(stores.authMethods.unlink("alice", "nostr", "hex-a")).toBe(false);
+    expect(stores.authMethods.countByUser("alice")).toBe(0);
+    expect(
+      stores.authMethods.findUserIdByExternalId("nostr", "hex-a"),
+    ).toBeUndefined();
+  });
+
+  it("purge уносит привязки каскадом, softDelete — оставляет", () => {
+    createUser("alice");
+    createUser("bob");
+    stores.authMethods.link("alice", "nostr", "hex-a", 100);
+    stores.authMethods.link("bob", "nostr", "hex-b", 100);
+
+    // Мягкое удаление строку users не трогает: привязка остаётся, но входа нет.
+    expect(stores.users.softDelete("alice", 200)).toBe(true);
+    expect(stores.authMethods.countByUser("alice")).toBe(1);
+    expect(stores.users.hasCredential("alice")).toBe(false);
+
+    // Жёсткое удаление — каскад по внешнему ключу.
+    expect(stores.users.purge("bob")).toBe(true);
+    expect(stores.authMethods.countByUser("bob")).toBe(0);
+    expect(
+      stores.authMethods.findUserIdByExternalId("nostr", "hex-b"),
+    ).toBeUndefined();
+  });
+});
+
+describe("AuthChallengeStore", () => {
+  const base = {
+    challengeId: "chal-1",
+    method: "nostr",
+    nonce: "nonce-1",
+    createdAt: 1_000,
+    expiresAt: 5_000,
+  } as const;
+
+  it("create + getById: поля и необязательные значения", () => {
+    stores.authChallenges.create({
+      ...base,
+      purpose: "login",
+      scope: "owner",
+      returnTo: "/x",
+    });
+    expect(stores.authChallenges.getById("chal-1")).toEqual({
+      challengeId: "chal-1",
+      method: "nostr",
+      nonce: "nonce-1",
+      purpose: "login",
+      scope: "owner",
+      userId: undefined,
+      inviteId: undefined,
+      returnTo: "/x",
+      createdAt: 1_000,
+      expiresAt: 5_000,
+      consumedAt: undefined,
+    });
+
+    stores.authChallenges.create({
+      challengeId: "chal-2",
+      method: "nostr",
+      nonce: "n2",
+      purpose: "link",
+      userId: "alice",
+      createdAt: 10,
+      expiresAt: 20,
+    });
+    const link = stores.authChallenges.getById("chal-2");
+    expect(link?.userId).toBe("alice");
+    expect(link?.scope).toBeUndefined();
+
+    stores.authChallenges.create({
+      challengeId: "chal-3",
+      method: "nostr",
+      nonce: "n3",
+      purpose: "register",
+      inviteId: "inv-1",
+      createdAt: 10,
+      expiresAt: 20,
+    });
+    expect(stores.authChallenges.getById("chal-3")?.inviteId).toBe("inv-1");
+    expect(stores.authChallenges.getById("missing")).toBeUndefined();
+  });
+
+  it("CHECK не пропускает неизвестное назначение", () => {
+    expect(() =>
+      stores.authChallenges.create({
+        ...base,
+        purpose: "signup" as never,
+      }),
+    ).toThrow();
+  });
+
+  it("markConsumed: первый раз true, второй false, истёкший — false", () => {
+    stores.authChallenges.create({ ...base, purpose: "login", scope: "viewer" });
+    expect(stores.authChallenges.markConsumed("chal-1", 2_000)).toBe(true);
+    expect(stores.authChallenges.getById("chal-1")?.consumedAt).toBe(2_000);
+    expect(stores.authChallenges.markConsumed("chal-1", 2_100)).toBe(false);
+    expect(stores.authChallenges.getById("chal-1")?.consumedAt).toBe(2_000);
+
+    stores.authChallenges.create({
+      ...base,
+      challengeId: "chal-exp",
+      purpose: "login",
+      scope: "viewer",
+      expiresAt: 1_500,
+    });
+    // Граница строгая: `expires_at > now`, на самом сроке уже истёк.
+    expect(stores.authChallenges.markConsumed("chal-exp", 1_500)).toBe(false);
+    expect(
+      stores.authChallenges.getById("chal-exp")?.consumedAt,
+    ).toBeUndefined();
+    expect(stores.authChallenges.markConsumed("missing", 1)).toBe(false);
+  });
+
+  it("markConsumed внутри чужой транзакции откатывается вместе с ней", () => {
+    stores.authChallenges.create({
+      ...base,
+      purpose: "register",
+      inviteId: "inv-1",
+    });
+    stores.db.exec("BEGIN IMMEDIATE");
+    expect(stores.authChallenges.markConsumed("chal-1", 2_000)).toBe(true);
+    stores.db.exec("ROLLBACK");
+    expect(stores.authChallenges.getById("chal-1")?.consumedAt).toBeUndefined();
+
+    // Вне транзакции отметка применяется и коммитится.
+    expect(stores.authChallenges.markConsumed("chal-1", 2_000)).toBe(true);
+    expect(stores.authChallenges.getById("chal-1")?.consumedAt).toBe(2_000);
+  });
+
+  it("prune удаляет только просроченные", () => {
+    stores.authChallenges.create({
+      ...base,
+      challengeId: "old",
+      purpose: "login",
+      scope: "viewer",
+      expiresAt: 1_000,
+    });
+    stores.authChallenges.create({
+      ...base,
+      challengeId: "fresh",
+      purpose: "login",
+      scope: "viewer",
+      expiresAt: 9_000,
+    });
+    expect(stores.authChallenges.prune(2_000)).toBe(1);
+    expect(stores.authChallenges.getById("old")).toBeUndefined();
+    expect(stores.authChallenges.getById("fresh")).toBeDefined();
+    expect(stores.authChallenges.prune(9_000)).toBe(1);
+    expect(stores.authChallenges.getById("fresh")).toBeUndefined();
+  });
+});
+
+describe("UserStore.hasCredential", () => {
+  it("пароль, привязка, ничего и удалённый", () => {
+    stores.users.create({
+      userId: "pw",
+      subjectId: "pw",
+      displayName: "PW",
+      passwordHash: "scrypt$a$b",
+      roles: ["viewer"],
+      now: 1,
+    });
+    stores.users.create({
+      userId: "key",
+      subjectId: "key",
+      displayName: "Key",
+      passwordHash: undefined,
+      roles: ["viewer"],
+      now: 1,
+    });
+    expect(stores.users.hasCredential("pw")).toBe(true);
+    expect(stores.users.hasCredential("key")).toBe(false);
+    expect(stores.users.hasCredential("ghost")).toBe(false);
+
+    // Привязка ключа активирует аккаунт без пароля.
+    expect(stores.authMethods.link("key", "nostr", "hex-key", 2)).toBe(
+      "created",
+    );
+    expect(stores.users.hasCredential("key")).toBe(true);
+
+    // Пароль и привязка одновременно — всё ещё true.
+    stores.authMethods.link("pw", "nostr", "hex-pw", 2);
+    expect(stores.users.hasCredential("pw")).toBe(true);
+
+    // Мягко удалённый — false, даже с паролем и привязкой.
+    expect(stores.users.softDelete("pw", 3)).toBe(true);
+    expect(stores.users.hasCredential("pw")).toBe(false);
+
+    // Снятие единственного ключа возвращает «ожидает активации».
+    expect(stores.authMethods.unlink("key", "nostr", "hex-key")).toBe(true);
+    expect(stores.users.hasCredential("key")).toBe(false);
   });
 });

@@ -18,7 +18,7 @@ import {
 } from "../auth/roles.js";
 
 /** 当前 schema 版本。每次改表结构都要 +1 并加一段 migration。 */
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 
 /**
  * 策略分享：`interactive` (по умолчанию) или `watch-only`.
@@ -256,6 +256,9 @@ function applyMigrations(db: DatabaseSync, current: number): void {
   if (current < 5) {
     migrateToV5(db);
   }
+  if (current < 6) {
+    migrateToV6(db);
+  }
 }
 
 /**
@@ -332,6 +335,51 @@ function migrateToV5(db: DatabaseSync): void {
       revoked_at INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_user_invites_created ON user_invites(created_at);
+  `);
+}
+
+/**
+ * v6: привязанные альтернативные способы входа и одноразовые challenge (§2.3).
+ *
+ * Миграция аддитивная — только `CREATE TABLE/INDEX IF NOT EXISTS`, данные не
+ * переписываются: существующие аккаунты остаются «только с паролем»
+ * (`user_auth_methods` пуста, `hasCredential` = `passwordHash !== undefined`).
+ * Уникальный `idx_user_auth_methods_external` — ключ между аккаунтами (источник
+ * `external-id-taken`), `PRIMARY KEY (user_id, method, external_id)` даёт
+ * идемпотентность привязки; `ON DELETE CASCADE` — жёсткий `purge` уносит
+ * привязки, а мягкое удаление строку не трогает (привязки остаются, вход
+ * блокируется проверкой «аккаунт удалён»). `auth_challenges` — короткоживущие
+ * технические строки (TTL 5 мин), их чистит `prune(now)`.
+ * @param db - открытая база внутри транзакции миграции.
+ */
+function migrateToV6(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS user_auth_methods (
+      user_id      TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+      method       TEXT NOT NULL,
+      external_id  TEXT NOT NULL,
+      created_at   INTEGER NOT NULL,
+      last_used_at INTEGER,
+      PRIMARY KEY (user_id, method, external_id)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_user_auth_methods_external
+      ON user_auth_methods(method, external_id);
+    CREATE INDEX IF NOT EXISTS idx_user_auth_methods_user ON user_auth_methods(user_id);
+
+    CREATE TABLE IF NOT EXISTS auth_challenges (
+      challenge_id TEXT PRIMARY KEY,
+      method       TEXT NOT NULL,
+      nonce        TEXT NOT NULL,
+      purpose      TEXT NOT NULL CHECK (purpose IN ('login', 'link', 'register')),
+      scope        TEXT CHECK (scope IS NULL OR scope IN ('owner', 'viewer', 'admin')),
+      user_id      TEXT,
+      invite_id    TEXT,
+      return_to    TEXT,
+      created_at   INTEGER NOT NULL,
+      expires_at   INTEGER NOT NULL,
+      consumed_at  INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_auth_challenges_expires ON auth_challenges(expires_at);
   `);
 }
 
@@ -1304,6 +1352,35 @@ export class UserStore {
   }
 
   /**
+   * Есть ли у активного аккаунта хоть один способ входа (§1.7).
+   *
+   * `true`, если задан пароль (`password_hash IS NOT NULL`) или привязан хотя бы
+   * один альтернативный способ (`user_auth_methods`). Неизвестный или мягко
+   * удалённый аккаунт → `false`. Это единственное определение «аккаунт
+   * активирован»: на него смотрят бейдж `pending activation` в панели и скрытие
+   * формы пароля в профиле.
+   * @param userId - id пользователя.
+   * @returns есть ли способ входа.
+   */
+  hasCredential(userId: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS present
+           FROM users u
+          WHERE u.user_id = ?
+            AND u.deleted_at IS NULL
+            AND (
+              u.password_hash IS NOT NULL
+              OR EXISTS (
+                SELECT 1 FROM user_auth_methods m WHERE m.user_id = u.user_id
+              )
+            )`,
+      )
+      .get(userId) as { present: number } | undefined;
+    return row !== undefined;
+  }
+
+  /**
    * Обновить профиль (displayName, disabled).
    *
    * Отключение гасит и веб-сессии пользователя в той же транзакции: иначе после
@@ -1729,6 +1806,377 @@ export class InviteStore {
   }
 }
 
+/** Привязанный альтернативный способ входа (§2.4). */
+export interface AuthMethodRecord {
+  readonly userId: string;
+  readonly method: string;
+  /** Канонический внешний id: для `nostr` — hex pubkey в нижнем регистре. */
+  readonly externalId: string;
+  readonly createdAt: number;
+  readonly lastUsedAt?: number | undefined;
+}
+
+/** Назначение одноразового challenge (§1.9). */
+export type AuthChallengePurpose = "login" | "link" | "register";
+
+/** Одноразовый challenge для входа по внешнему ключу (§2.4). */
+export interface AuthChallengeRecord {
+  readonly challengeId: string;
+  readonly method: string;
+  readonly nonce: string;
+  readonly purpose: AuthChallengePurpose;
+  /** Область будущей сессии (`login`). */
+  readonly scope?: WebSessionScope | undefined;
+  /** `link` — чей профиль; `register` — приглашённый после успеха. */
+  readonly userId?: string | undefined;
+  /** `register` — id приглашения. */
+  readonly inviteId?: string | undefined;
+  /** `login` — куда вернуть браузер. */
+  readonly returnTo?: string | undefined;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly consumedAt?: number | undefined;
+}
+
+/** Данные нового challenge (`AuthChallengeStore.create`). */
+export interface NewAuthChallengeRecord {
+  readonly challengeId: string;
+  readonly method: string;
+  readonly nonce: string;
+  readonly purpose: AuthChallengePurpose;
+  readonly scope?: WebSessionScope | undefined;
+  readonly userId?: string | undefined;
+  readonly inviteId?: string | undefined;
+  readonly returnTo?: string | undefined;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+}
+
+/** 把 `user_auth_methods` 的一行映射为记录。 */
+function toAuthMethodRecord(row: Record<string, unknown>): AuthMethodRecord {
+  const lastUsedAt = row["last_used_at"];
+  return {
+    userId: String(row["user_id"]),
+    method: String(row["method"]),
+    externalId: String(row["external_id"]),
+    createdAt: Number(row["created_at"]),
+    ...(lastUsedAt === null || lastUsedAt === undefined
+      ? {}
+      : { lastUsedAt: Number(lastUsedAt) }),
+  };
+}
+
+/**
+ * Проверить, что ошибка — конфликт уникальности `user_auth_methods`.
+ *
+ * Уникальны и `PRIMARY KEY (user_id, method, external_id)`, и индекс
+ * `idx_user_auth_methods_external (method, external_id)`; SQLite сообщает об
+ * обоих как `UNIQUE constraint failed: user_auth_methods.<колонка>…`.
+ * @param error - пойманная ошибка.
+ * @returns ошибка уникальности таблицы привязок.
+ */
+function isUniqueAuthMethodError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return error.message.includes("UNIQUE constraint failed: user_auth_methods.");
+}
+
+/**
+ * Хранилище привязанных альтернативных способов входа (`user_auth_methods`, §2.4).
+ *
+ * Строка — публичный ключ пользователя (`external_id`); приватные ключи, seed и
+ * подписи сюда не попадают никогда. `link` идемпотентен для той же пары, а ключ,
+ * занятый другим аккаунтом, даёт `'conflict'` (уникальный индекс
+ * `idx_user_auth_methods_external`).
+ */
+export class AuthMethodStore {
+  constructor(private readonly db: DatabaseSync) {}
+
+  /**
+   * Привязки пользователя.
+   * @param userId - id пользователя.
+   * @returns привязки в порядке появления.
+   */
+  listByUser(userId: string): AuthMethodRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM user_auth_methods
+          WHERE user_id = ?
+          ORDER BY created_at, method, external_id`,
+      )
+      .all(userId) as Record<string, unknown>[];
+    return rows.map(toAuthMethodRecord);
+  }
+
+  /**
+   * Владелец внешнего ключа.
+   * @param method - id метода (`nostr`).
+   * @param externalId - канонический внешний id.
+   * @returns id пользователя или undefined, если ключ не привязан.
+   */
+  findUserIdByExternalId(method: string, externalId: string): string | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT user_id FROM user_auth_methods WHERE method = ? AND external_id = ?",
+      )
+      .get(method, externalId) as { user_id: string } | undefined;
+    return row?.user_id;
+  }
+
+  /**
+   * Привязать внешний ключ к аккаунту.
+   *
+   * Идемпотентно для той же пары (`'exists'`); гонка за ключ разрешается
+   * уникальным индексом: `UNIQUE` на `INSERT` → перечитать владельца →
+   * `'conflict'`, если ключ достался другому аккаунту.
+   * @param userId - id пользователя (должен существовать: внешний ключ).
+   * @param method - id метода.
+   * @param externalId - канонический внешний id.
+   * @param now - текущее время.
+   * @returns `'created'`, `'exists'` или `'conflict'`.
+   */
+  link(
+    userId: string,
+    method: string,
+    externalId: string,
+    now: number,
+  ): "created" | "exists" | "conflict" {
+    const existing = this.db
+      .prepare(
+        `SELECT 1 AS present FROM user_auth_methods
+          WHERE user_id = ? AND method = ? AND external_id = ?`,
+      )
+      .get(userId, method, externalId) as { present: number } | undefined;
+    if (existing !== undefined) return "exists";
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO user_auth_methods (user_id, method, external_id, created_at, last_used_at)
+           VALUES (?, ?, ?, ?, NULL)`,
+        )
+        .run(userId, method, externalId, now);
+      return "created";
+    } catch (error) {
+      if (!isUniqueAuthMethodError(error)) throw error;
+      const owner = this.findUserIdByExternalId(method, externalId);
+      return owner === userId ? "exists" : "conflict";
+    }
+  }
+
+  /**
+   * Отвязать внешний ключ от аккаунта.
+   * @param userId - id пользователя.
+   * @param method - id метода.
+   * @param externalId - канонический внешний id.
+   * @returns была ли привязка (true — удалена).
+   */
+  unlink(userId: string, method: string, externalId: string): boolean {
+    const result = this.db
+      .prepare(
+        `DELETE FROM user_auth_methods
+          WHERE user_id = ? AND method = ? AND external_id = ?`,
+      )
+      .run(userId, method, externalId);
+    return Number(result.changes) === 1;
+  }
+
+  /**
+   * Отметить успешный вход по ключу.
+   * @param userId - id пользователя.
+   * @param method - id метода.
+   * @param externalId - канонический внешний id.
+   * @param now - текущее время.
+   */
+  touchLastUsed(
+    userId: string,
+    method: string,
+    externalId: string,
+    now: number,
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE user_auth_methods SET last_used_at = ?
+          WHERE user_id = ? AND method = ? AND external_id = ?`,
+      )
+      .run(now, userId, method, externalId);
+  }
+
+  /**
+   * Сколько привязок у аккаунта (для правила «нельзя отвязать последний способ», §7.6).
+   * @param userId - id пользователя.
+   * @returns число привязок.
+   */
+  countByUser(userId: string): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS n FROM user_auth_methods WHERE user_id = ?")
+      .get(userId) as { n: number };
+    return Number(row.n);
+  }
+
+  /**
+   * Какие методы встречаются в привязках (диагностика, `relay user methods`).
+   * @returns отсортированный список id методов.
+   */
+  listMethodIds(): string[] {
+    const rows = this.db
+      .prepare("SELECT DISTINCT method FROM user_auth_methods ORDER BY method")
+      .all() as { method: string }[];
+    return rows.map((row) => row.method);
+  }
+}
+
+/**
+ * Разобрать `purpose` строки `auth_challenges`.
+ * @param value - сырое значение из БД.
+ * @returns назначение или undefined для неизвестного значения (fail-closed).
+ */
+function parseChallengePurpose(value: unknown): AuthChallengePurpose | undefined {
+  if (value === "login" || value === "link" || value === "register") return value;
+  return undefined;
+}
+
+/** Необязательное число из строки БД: `NULL` → undefined. */
+function optionalNumber(value: unknown): number | undefined {
+  return value === null || value === undefined ? undefined : Number(value);
+}
+
+/** Необязательная строка из строки БД: `NULL` → undefined. */
+function optionalString(value: unknown): string | undefined {
+  return value === null || value === undefined ? undefined : String(value);
+}
+
+/**
+ * Разобрать строку `auth_challenges`.
+ *
+ * Строка с неизвестными `purpose`/`scope` не читается вовсе (fail-closed, как
+ * `parseSessionScope`): испорченная запись не должна выглядеть валидным
+ * challenge.
+ * @param row - строка таблицы.
+ * @returns запись или undefined для испорченных значений.
+ */
+function toAuthChallengeRecord(
+  row: Record<string, unknown>,
+): AuthChallengeRecord | undefined {
+  const purpose = parseChallengePurpose(row["purpose"]);
+  if (purpose === undefined) return undefined;
+  const rawScope = row["scope"];
+  const scope =
+    rawScope === null || rawScope === undefined
+      ? undefined
+      : parseSessionScope(rawScope);
+  if (rawScope !== null && rawScope !== undefined && scope === undefined) {
+    return undefined;
+  }
+  return {
+    challengeId: String(row["challenge_id"]),
+    method: String(row["method"]),
+    nonce: String(row["nonce"]),
+    purpose,
+    scope,
+    userId: optionalString(row["user_id"]),
+    inviteId: optionalString(row["invite_id"]),
+    returnTo: optionalString(row["return_to"]),
+    createdAt: Number(row["created_at"]),
+    expiresAt: Number(row["expires_at"]),
+    consumedAt: optionalNumber(row["consumed_at"]),
+  };
+}
+
+/**
+ * Хранилище одноразовых challenge для входа по внешнему ключу
+ * (`auth_challenges`, §2.4).
+ *
+ * Строки короткоживущие (TTL 5 минут, §1.9) и технические: nonce одноразовый,
+ * секретов в таблице нет. `markConsumed` атомарен (`changes === 1`), поэтому
+ * повторный `verify` того же challenge получает `false` и трактуется как
+ * `challenge-invalid`.
+ */
+export class AuthChallengeStore {
+  constructor(private readonly db: DatabaseSync) {}
+
+  /**
+   * Сохранить новый challenge.
+   * @param input - параметры challenge.
+   */
+  create(input: NewAuthChallengeRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO auth_challenges
+           (challenge_id, method, nonce, purpose, scope, user_id, invite_id, return_to,
+            created_at, expires_at, consumed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      )
+      .run(
+        input.challengeId,
+        input.method,
+        input.nonce,
+        input.purpose,
+        input.scope ?? null,
+        input.userId ?? null,
+        input.inviteId ?? null,
+        input.returnTo ?? null,
+        input.createdAt,
+        input.expiresAt,
+      );
+  }
+
+  /**
+   * Прочитать challenge по id.
+   * @param challengeId - id challenge.
+   * @returns запись или undefined (нет строки либо значения не читаются).
+   */
+  getById(challengeId: string): AuthChallengeRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM auth_challenges WHERE challenge_id = ?")
+      .get(challengeId) as Record<string, unknown> | undefined;
+    return row === undefined ? undefined : toAuthChallengeRecord(row);
+  }
+
+  /**
+   * Отметить challenge использованным (одноразовость, §1.9).
+   *
+   * `false` — challenge уже использован, истёк или его нет: гонку двух `verify`
+   * разрешает само условие `consumed_at IS NULL AND expires_at > ?`. Свою
+   * транзакцию метод открывает только вне уже начатой: вызов из `onValid`
+   * приглашения идёт внутри его транзакции и откатывается вместе с ней.
+   * @param challengeId - id challenge.
+   * @param now - текущее время.
+   * @returns `true`, если отметка применена этим вызовом.
+   */
+  markConsumed(challengeId: string, now: number): boolean {
+    const run = (): boolean => {
+      const result = this.db
+        .prepare(
+          `UPDATE auth_challenges SET consumed_at = ?
+            WHERE challenge_id = ? AND consumed_at IS NULL AND expires_at > ?`,
+        )
+        .run(now, challengeId, now);
+      return Number(result.changes) === 1;
+    };
+    if (this.db.isTransaction) return run();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const updated = run();
+      this.db.exec("COMMIT");
+      return updated;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * Удалить просроченные challenge (вызывается таймером чистки).
+   * @param now - текущее время.
+   * @returns сколько строк удалено.
+   */
+  prune(now: number): number {
+    const result = this.db
+      .prepare("DELETE FROM auth_challenges WHERE expires_at <= ?")
+      .run(now);
+    return Number(result.changes);
+  }
+}
+
 /** 一个 Relay 实例的全部存储句柄。 */
 export interface Stores {
   readonly db: DatabaseSync;
@@ -1739,6 +2187,8 @@ export interface Stores {
   readonly audit: AuditStore;
   readonly users: UserStore;
   readonly invites: InviteStore;
+  readonly authMethods: AuthMethodStore;
+  readonly authChallenges: AuthChallengeStore;
 }
 
 /**
@@ -1757,5 +2207,7 @@ export function openStores(path: string): Stores {
     audit: new AuditStore(db),
     users: new UserStore(db),
     invites: new InviteStore(db),
+    authMethods: new AuthMethodStore(db),
+    authChallenges: new AuthChallengeStore(db),
   };
 }
