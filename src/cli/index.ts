@@ -9,7 +9,13 @@ import { runUserCommand } from "./user.js";
 import { runShareCommand } from "./share.js";
 
 const USAGE =
-  "usage: relay user <add|remove|list|reset-password|set-role|disable|enable|import|export>\n" +
+  "usage: relay user <add|remove|restore|purge|list|reset-password|set-role|disable|enable|invite|invites|invite-revoke|import|export|bind|unbind|methods>\n" +
+  "       relay user list [--deleted]\n" +
+  "       relay user add <id> [--password <p>] [--no-password] [--npub <npub|hex>] [--display-name <n>] [--role <role>...]\n" +
+  "       relay user invite [--ttl 30m|12h|7d]\n" +
+  "       relay user bind <id> <npub|hex> [--method nostr]\n" +
+  "       relay user unbind <id> <npub|hex> [--method nostr]\n" +
+  "       relay user methods <id>\n" +
   "       relay share set-policy <shareId> watch-only|interactive\n" +
   "       relay share show-policy <shareId>\n";
 

@@ -89,13 +89,118 @@ host, over an SSH tunnel (`ssh -L 8787:127.0.0.1:8787 relay-host`), or from a sh
 runs the CLI. Set `RELAY_ADMIN_LOCALHOST_ONLY=false` only if the admin API really has to
 be reachable through the proxy; the token is then the only boundary.
 
+The web panel below is a separate contour and does not need the token: it signs accounts
+holding the `admin` role in on its own login page and is off unless
+`RELAY_ADMIN_UI_ENABLED=true`.
+
 ## 5. Point DSH at the relay
 
 In the DSH share dialog, enter the relay base URL (`https://relay.example.com`) once; the
 owner state file keeps it for later shares. The share link that DSH produces looks like
 `https://relay.example.com/?shareId=...`.
 
-## 6. Verify
+## 6. Admin panel, invitations and restore
+
+The browser panel is **off by default**. Turn it on in `/etc/dsh-liveshare-relay/relay.env`:
+
+```sh
+RELAY_ADMIN_UI_ENABLED=true
+# invite links are built from this URL, so it must be the external https one
+RELAY_PUBLIC_URL=https://relay.example.com
+```
+
+```sh
+sudo systemctl restart dsh-liveshare-relay
+```
+
+The panel admits accounts holding the `admin` role: give one account that role in
+`users.yaml` (see `deploy/users.yaml.example` — `carol`) or with
+`dsh-liveshare-relay user set-role <id> --role admin`. Then open
+`https://relay.example.com/__liveshare/admin-ui/` and sign in on its own login page. Panel
+password sign-in uses the `local-password` provider, so keep it in `RELAY_AUTH_PROVIDERS`.
+The panel sends `x-frame-options: DENY` itself; the reverse proxy needs no extra headers.
+
+With the panel on, the relay checks at every start that it is reachable and complains on `stderr`
+even when logging is off: `relay: error: admin.ui.no-users: …` when the user table is empty and
+`relay: warn: admin.ui.no-admin: …` when no active account holds the `admin` role (a disabled,
+banned or deleted administrator does not count). Watch the first start after enabling the panel —
+`journalctl -u dsh-liveshare-relay -n 20` — and grant the role if the warning is there.
+
+Invite somebody:
+
+1. Open **Create invite link** (or `/__liveshare/admin-ui/invitations`), optionally fill
+   *Valid for (days)* (1–365; empty means `RELAY_INVITE_TTL_MS`, 7 days) and press
+   **Create invite link**.
+2. Copy the link from the page — it is shown **only once** (the relay stores just the
+   SHA-256 of the token). The CLI produces the same link: `dsh-liveshare-relay user invite
+   --ttl 7d`.
+3. Send it to the person: on `/__liveshare/register` they choose their own login, password
+   and roles; the invite is single-use and expires.
+4. `Invitations` lists every link with its status (`pending` / `used` / `revoked` /
+   `expired`) and `usedBy` — the account created with it. A pending link can be revoked
+   there; an expired or used one cannot be revived.
+
+Restore a deleted user: deletion in the panel is a **soft delete** — the account moves to
+the **Deleted** tab with its roles and password kept. Open the account there and press
+**Restore** (or run `dsh-liveshare-relay user restore <id>`). A permanent removal is
+CLI-only: `dsh-liveshare-relay user purge <id> --force`. The purge deletes the row for good,
+but if the same login is still listed in `users.yaml` the next start re-imports it — remove
+that entry from the file too (the CLI prints the same reminder).
+
+`RELAY_PUBLIC_URL` must be the external URL in every invite link — behind a proxy that is
+`https://relay.example.com`, not `http://127.0.0.1:8787`. Without it no invite is issued:
+the panel answers `Set RELAY_PUBLIC_URL to issue invite links`, and the CLI fails with the
+same hint. The CLI reads the variable from its own environment, so run it as
+`RELAY_PUBLIC_URL=https://relay.example.com dsh-liveshare-relay user invite` if the shell
+does not have it.
+
+## 7. Nostr sign-in (optional)
+
+Signing in with a key the user owns (a NIP-07 browser signer such as nos2x or Alby) is **off by
+default**.
+
+Nothing else has to be installed or connected: **no external Nostr relay or node is involved**. This
+relay plays the part of the Nostr relay in NIP-42 itself — it issues the challenge, verifies the
+Schnorr signature and expects its own address (`RELAY_PUBLIC_URL`) in the `relay` tag of the signed
+event (`kind 22242`). There is no `wss://` upstream, no `strfry` / `nostr-rs-relay` to deploy, and no
+outbound network access for sign-in. What a user needs is a browser extension with NIP-07 (nos2x,
+Alby, …): it keeps the key on their machine, answers as `window.nostr` and shows the relay's domain
+when it asks to sign.
+
+To turn it on, add two lines to `/etc/dsh-liveshare-relay/relay.env`:
+
+```sh
+RELAY_AUTH_METHODS=nostr
+# the signed message carries the relay address, so this must be the external https URL
+RELAY_PUBLIC_URL=https://relay.example.com
+```
+
+```sh
+sudo systemctl restart dsh-liveshare-relay
+curl -s https://relay.example.com/__liveshare/owner-login | grep -o "Sign in with Nostr"
+```
+
+The last command should print `Sign in with Nostr`: the button now appears under the password form on
+`/__liveshare/owner-login`, `/__liveshare/viewer-login` and `/__liveshare/admin-ui/login`, and
+**Activate with Nostr** shows up on invite registration pages. An empty `RELAY_AUTH_METHODS` (or no
+line at all) turns the buttons and the endpoints off again; an unknown method id, or `nostr` without
+`RELAY_PUBLIC_URL`, makes the relay refuse to start.
+
+Link a key for an existing account from the relay host (`npub1…` or hex):
+
+```sh
+dsh-liveshare-relay user bind <id> <npub|hex>
+dsh-liveshare-relay user methods <id>
+```
+
+or from the **Sign-in methods** block on the user card in the panel. Users can also link a key
+themselves in `/__liveshare/profile` with a signature from their signer.
+
+Changing `RELAY_PUBLIC_URL` invalidates the challenges issued in the previous five minutes (their
+`relay` tag no longer matches), so a sign-in started right before the change has to be retried — the
+page asks for a new challenge on the next click, nothing else breaks.
+
+## 8. Verify
 
 ```sh
 # health

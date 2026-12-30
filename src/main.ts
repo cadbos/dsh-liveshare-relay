@@ -12,6 +12,7 @@ import {
   hashToken,
   type ShareRegistrationResult,
   type Stores,
+  type UserStore,
 } from "./store/index.js";
 import { UserDirectory, UsersFileError } from "./auth/users.js";
 import { bootstrapUsersFromYaml } from "./auth/import.js";
@@ -19,8 +20,24 @@ import { buildAuthRegistry } from "./auth/providers/index.js";
 import type { AuthRegistry } from "./auth/providers/registry.js";
 import { createLogger, type Logger } from "./log/index.js";
 import { AdminService } from "./admin/service.js";
+import { AltAuthRegistry, buildAltAuthMethods } from "./auth/alt/registry.js";
+import { AltAuthService, type AltAuthDeps } from "./auth/alt/service.js";
+import {
+  CHALLENGE_RATE_LIMIT_MAX,
+  CHALLENGE_RATE_LIMIT_WINDOW_MS,
+  routeAltAuth,
+  type AltAuthRouteDeps,
+} from "./auth/alt/routes.js";
 import { routeAdmin, type AdminDeps } from "./admin/endpoints.js";
+import { routeRegister, type RegisterDeps } from "./admin/register.js";
+import { routeAdminUi } from "./admin/ui/routes.js";
+import type { AdminUiDeps } from "./admin/ui/session.js";
+import { routeProfile, type ProfileDeps } from "./admin/profile.js";
 import { SessionService } from "./auth/session.js";
+import {
+  RELAY_IDENTITY_PROVIDER,
+  RELAY_IDENTITY_TENANT,
+} from "./auth/identity.js";
 import { RateLimiter } from "./auth/rate-limit.js";
 import {
   sendJson,
@@ -101,6 +118,8 @@ export interface Relay {
   readonly limiter: RateLimiter;
   /** 限速器 отклонённых watch-only кадров; тоже чистится по таймеру. */
   readonly denyLimiter: RateLimiter;
+  /** Квота выдачи ALT-challenge: чистится тем же таймером. */
+  readonly challengeLimiter: RateLimiter;
   readonly authService: OwnerAuthService;
   readonly tunnel: TunnelManager;
   readonly streams: StreamTracker;
@@ -152,13 +171,23 @@ function viewerAssetPath(url: URL): string {
  * @returns Relay 实例。
  */
 export function createRelay(config: RelayConfig): Relay {
+  const logger = createLogger(config.log);
   const stores = openStores(config.databasePath);
-  // Первый запуск: переносим пользователей из users.yaml в SQLite (идемпотентно).
-  bootstrapUsersFromYaml(stores.users, config.usersFile, Date.now());
+  // users.yaml доливается на каждом старте: новые пользователи добавляются,
+  // существующие (в том числе мягко удалённые в панели) не перетираются.
+  bootstrapUsersFromYaml(
+    stores.users,
+    config.usersFile,
+    Date.now(),
+    logger,
+    stores.authMethods,
+  );
   const users = new UserDirectory(stores.users);
   const auth = buildAuthRegistry(users, config.authProviders);
-  const logger = createLogger(config.log);
   const sessions = new SessionService(stores.sessions, config.sessionTtlMs);
+  // Альтернативные способы входа (§1.7–§1.9): методы, включённые в
+  // RELAY_AUTH_METHODS; неизвестный id уже отсеян конфигом на старте.
+  const altRegistry = new AltAuthRegistry(buildAltAuthMethods(), config.authMethods);
   const loginLimiter = new RateLimiter(
     config.loginMaxAttempts,
     config.loginWindowMs,
@@ -168,6 +197,11 @@ export function createRelay(config: RelayConfig): Relay {
   const denyLimiter = new RateLimiter(
     config.deniedFrameMaxAttempts,
     config.deniedFrameWindowMs,
+  );
+  // Квота выдачи ALT-challenge: анонимный запрос пишет строку в `auth_challenges`.
+  const challengeLimiter = new RateLimiter(
+    CHALLENGE_RATE_LIMIT_MAX,
+    CHALLENGE_RATE_LIMIT_WINDOW_MS,
   );
   const tunnel = new TunnelManager(logger);
   const streams = new StreamTracker(
@@ -193,6 +227,7 @@ export function createRelay(config: RelayConfig): Relay {
     users,
     auth,
     sessions,
+    altRegistry,
     limiter: loginLimiter,
     trustProxy: config.trustProxy,
     publicUrl: config.publicUrl,
@@ -203,6 +238,7 @@ export function createRelay(config: RelayConfig): Relay {
     users,
     auth,
     sessions,
+    altRegistry,
     limiter: loginLimiter,
     trustProxy: config.trustProxy,
     publicUrl: config.publicUrl,
@@ -222,8 +258,38 @@ export function createRelay(config: RelayConfig): Relay {
     users: stores.users,
     shares: stores.shares,
     audit: stores.audit,
+    invites: stores.invites,
+    authMethods: stores.authMethods,
+    altRegistry,
+    sessions,
+    publicUrl: config.publicUrl,
+    inviteTtlMs: config.inviteTtlMs,
     now,
   });
+  const altAuthDeps: AltAuthDeps = {
+    registry: altRegistry,
+    users: stores.users,
+    sessions,
+    challenges: stores.authChallenges,
+    authMethods: stores.authMethods,
+    audit: stores.audit,
+    admin: adminService,
+    adminUiEnabled: config.adminUiEnabled,
+    publicUrl: config.publicUrl,
+    now,
+  };
+  const altAuthService = new AltAuthService(altAuthDeps);
+  const altAuthRouteDeps: AltAuthRouteDeps = {
+    service: altAuthService,
+    sessions,
+    users: stores.users,
+    limiter: loginLimiter,
+    challengeLimiter,
+    trustProxy: config.trustProxy,
+    publicUrl: config.publicUrl,
+    maxBodyBytes: config.maxRequestBodyBytes,
+    now,
+  };
   const adminDeps: AdminDeps = {
     service: adminService,
     audit: stores.audit,
@@ -231,6 +297,47 @@ export function createRelay(config: RelayConfig): Relay {
     token: config.adminToken,
     localhostOnly: config.adminLocalhostOnly,
     trustProxy: config.trustProxy,
+    maxBodyBytes: config.maxRequestBodyBytes,
+    now,
+  };
+  // Веб-панель администратора (§7): отдельный контур со входом по роли `admin`;
+  // при `RELAY_ADMIN_UI_ENABLED=false` маршруты не обрабатываются (общий 404).
+  const adminUiDeps: AdminUiDeps = {
+    enabled: config.adminUiEnabled,
+    service: adminService,
+    users: stores.users,
+    audit: stores.audit,
+    auth,
+    altRegistry,
+    sessions,
+    limiter: loginLimiter,
+    trustProxy: config.trustProxy,
+    publicUrl: config.publicUrl,
+    maxBodyBytes: config.maxRequestBodyBytes,
+    now,
+  };
+  // Регистрация по приглашению (§4): анонимная страница со одноразовым токеном.
+  const registerDeps: RegisterDeps = {
+    service: adminService,
+    sessions,
+    altRegistry,
+    trustProxy: config.trustProxy,
+    publicUrl: config.publicUrl,
+    maxBodyBytes: config.maxRequestBodyBytes,
+    now,
+  };
+  // Профиль (§6): самообслуживание любого веб-сеанса; `users` — хранилище, а не
+  // `UserDirectory`: роли меняются мимо guard'а админ-сервиса (§6.2).
+  const profileDeps: ProfileDeps = {
+    users: stores.users,
+    auth,
+    sessions,
+    limiter: loginLimiter,
+    audit: stores.audit,
+    altRegistry,
+    admin: adminService,
+    trustProxy: config.trustProxy,
+    publicUrl: config.publicUrl,
     maxBodyBytes: config.maxRequestBodyBytes,
     now,
   };
@@ -427,6 +534,21 @@ export function createRelay(config: RelayConfig): Relay {
 
     // админ-контур: отдельная аутентификация по специальному токену
     if (await routeAdmin(req, res, url, adminDeps)) return;
+
+    // Веб-панель администратора: свой вход по роли `admin`, cookie
+    // `relay_admin_session`; `RELAY_ADMIN_UI_ENABLED=false` → 404 для всех (§1.2).
+    if (await routeAdminUi(req, res, url, adminUiDeps)) return;
+
+    // Регистрация по приглашению и профиль (§4, §6): до owner/viewer-веток, чтобы
+    // токен приглашения и сеанс профиля не зависели от `shareId` в запросе.
+    // Профиль не закрыт `RELAY_ADMIN_UI_ENABLED`: это самообслуживание, а не панель.
+    if (await routeRegister(req, res, url, registerDeps)) return;
+    if (await routeProfile(req, res, url, profileDeps)) return;
+
+    // Альтернативный вход по ключу (§1.9): challenge/verify. Префикс
+    // `/__liveshare/auth/` не пересекается с существующими маршрутами:
+    // `/__liveshare/auth/start` под шаблон не подходит и обрабатывается ниже.
+    if (await routeAltAuth(req, res, url, altAuthRouteDeps)) return;
 
     // owner 登录
     if (path === "/__liveshare/owner-login") {
@@ -752,8 +874,8 @@ export function createRelay(config: RelayConfig): Relay {
     if (!users.capabilitiesOf(user.userId).canView) return undefined;
     return {
       actor: {
-        providerId: "relay",
-        tenantId: "default",
+        providerId: RELAY_IDENTITY_PROVIDER,
+        tenantId: RELAY_IDENTITY_TENANT,
         subjectId: user.subjectId,
       },
       displayName: user.displayName,
@@ -770,6 +892,7 @@ export function createRelay(config: RelayConfig): Relay {
     sessions,
     limiter: loginLimiter,
     denyLimiter,
+    challengeLimiter,
     authService,
     tunnel,
     streams,
@@ -795,6 +918,97 @@ export function createRelay(config: RelayConfig): Relay {
       });
     },
   };
+}
+
+/** Стартовое предупреждение: уровень, событие и текст сообщения (§9). */
+export interface StartupWarning {
+  readonly level: "error" | "warn";
+  readonly event: string;
+  readonly message: string;
+}
+
+/**
+ * Минимум, нужный стартовым предупреждениям: логгер, конфиг и пользователи.
+ *
+ * Структурный тип, а не `Relay`: так проверку можно вызвать в тестах без
+ * поднятия сервера и без всего остального хозяйства релея.
+ */
+export interface StartupWarningTarget {
+  readonly config: {
+    readonly adminUiEnabled: boolean;
+    readonly log: { readonly enabled: boolean };
+  };
+  readonly stores: {
+    readonly users: Pick<UserStore, "isEmpty" | "countActiveWithCapability">;
+  };
+  readonly logger: Pick<Logger, "error" | "warn">;
+}
+
+/**
+ * Проверить достижимость веб-панели администратора на старте (§9).
+ *
+ * Панель включается `RELAY_ADMIN_UI_ENABLED=true`, но войти в неё может только
+ * активный аккаунт с ролью `admin`: без такого аккаунта контур отвечает `403`
+ * всем и остаётся недостижимым. Проверка выполняется один раз на старте (после
+ * импорта `users.yaml`): пустая таблица пользователей — критическое
+ * предупреждение `admin.ui.no-users`, непустая без активного администратора —
+ * `admin.ui.no-admin`. Носители считаются по capability среди активных
+ * аккаунтов (`countActiveWithCapability`), поэтому отключённый или забаненный
+ * администратор панель не открывает и предупреждение не снимает.
+ * @param options - признак включённой панели и хранилище пользователей.
+ * @returns сработавшие предупреждения: пусто — панель выключена или всё в порядке.
+ */
+export function adminUiStartupWarnings(options: {
+  readonly adminUiEnabled: boolean;
+  readonly users: Pick<UserStore, "isEmpty" | "countActiveWithCapability">;
+}): StartupWarning[] {
+  if (!options.adminUiEnabled) return [];
+  if (options.users.isEmpty()) {
+    return [
+      {
+        level: "error",
+        event: "admin.ui.no-users",
+        message:
+          "at least one user with the `admin` role is required; add one via `users.yaml` or `relay user add`",
+      },
+    ];
+  }
+  if (options.users.countActiveWithCapability("canAdmin") === 0) {
+    return [
+      {
+        level: "warn",
+        event: "admin.ui.no-admin",
+        message:
+          "no active user has the `admin` role; the web panel is unreachable until one is granted",
+      },
+    ];
+  }
+  return [];
+}
+
+/**
+ * Вывести стартовое предупреждение в лог и — при выключенном логировании — на stderr.
+ *
+ * Логирование по умолчанию выключено (`RELAY_LOG_ENABLED=false`, логгер тогда
+ * no-op), а предупреждение о недостижимой панели нужно увидеть при первом же
+ * запуске: без этого строка тонула бы в пустом логе. Поэтому при выключенном
+ * логе она пишется в stderr напрямую (как ошибки конфигурации и `users.yaml`),
+ * а при включённом уходит в настроенный приёмник лога и в stderr не дублируется.
+ * @param target - логгер, конфиг и пользователи.
+ * @param warnings - предупреждения к выводу.
+ */
+export function reportStartupWarnings(
+  target: StartupWarningTarget,
+  warnings: readonly StartupWarning[],
+): void {
+  for (const warning of warnings) {
+    target.logger[warning.level](warning.event, warning.message);
+    if (!target.config.log.enabled) {
+      process.stderr.write(
+        `relay: ${warning.level}: ${warning.event}: ${warning.message}\n`,
+      );
+    }
+  }
 }
 
 function statusText(status: number): string {
@@ -849,12 +1063,24 @@ export async function main(): Promise<void> {
 
   const { host, port } = await relay.listen();
   relay.logger.info("relay.listening", `http://${host}:${String(port)}`);
+  const startupWarnings: StartupWarning[] = [];
   if (!config.publicUrl.startsWith("https://")) {
-    relay.logger.warn(
-      "relay.insecure-cookies",
-      "RELAY_PUBLIC_URL is not https, so session cookies are issued without the Secure flag",
-    );
+    startupWarnings.push({
+      level: "warn",
+      event: "relay.insecure-cookies",
+      message:
+        "RELAY_PUBLIC_URL is not https, so session cookies are issued without the Secure flag",
+    });
   }
+  // Панель включена, но войти в неё некому: без активного `admin` контур
+  // отвечает 403 всем (§9). Проверка один раз на старте, после импорта users.yaml.
+  startupWarnings.push(
+    ...adminUiStartupWarnings({
+      adminUiEnabled: config.adminUiEnabled,
+      users: relay.stores.users,
+    }),
+  );
+  reportStartupWarnings(relay, startupWarnings);
 
   // 定期清理：过期 session、授权码、限速空桶、审计保留期。
   // 不清理会让内存和数据库无限增长——第三方 relay 的 shares.json 就是这么烂掉的。
@@ -863,8 +1089,13 @@ export async function main(): Promise<void> {
     relay.sessions.prune(now);
     relay.limiter.prune(now);
     relay.denyLimiter.prune(now);
+    relay.challengeLimiter.prune(now);
     relay.authService.prune(now);
     relay.stores.sessions.prune(now);
+    // Терминальные приглашения живут ограниченный срок (история в панели), но не вечно.
+    relay.stores.invites.prune(now);
+    // Одноразовые challenge ALT-входа живут 5 минут (§1.9): просроченные удаляются.
+    relay.stores.authChallenges.prune(now);
     relay.stores.audit.prune(now - 90 * 24 * 3600_000);
     // 空闲超时的流：通过 RPC 通知 owner 取消，而不是 tunnel.cancel。
     // tunnel.cancel 取消的是 pending 请求（按 tunnel 自己的 id 编号），
@@ -877,8 +1108,8 @@ export async function main(): Promise<void> {
           expired.shareId,
           { op: "stream-cancel", id: expired.id },
           expired.actor ?? {
-            providerId: "relay",
-            tenantId: "default",
+            providerId: RELAY_IDENTITY_PROVIDER,
+            tenantId: RELAY_IDENTITY_TENANT,
             subjectId: "relay-pruner",
           },
         )

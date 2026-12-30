@@ -18,7 +18,7 @@ import {
 } from "../auth/roles.js";
 
 /** 当前 schema 版本。每次改表结构都要 +1 并加一段 migration。 */
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 6;
 
 /**
  * 策略分享：`interactive` (по умолчанию) или `watch-only`.
@@ -68,11 +68,30 @@ export interface ShareRecord {
   readonly dshVersion?: string | undefined;
 }
 
+/** Область действия веб-сессии: `owner`, `viewer` или `admin` (веб-панель). */
+export type WebSessionScope = "owner" | "viewer" | "admin";
+
+/** Белый список значений `web_sessions.scope`, которые вообще читаются. */
+const SESSION_SCOPES: readonly WebSessionScope[] = ["owner", "viewer", "admin"];
+
+/**
+ * Разобрать `scope` строки `web_sessions`.
+ *
+ * Неизвестное значение → `undefined` (fail-closed): «схлопнуть» его в `viewer`
+ * нельзя, иначе испорченная строка превратилась бы в валидную viewer-сессию.
+ */
+function parseSessionScope(value: unknown): WebSessionScope | undefined {
+  for (const scope of SESSION_SCOPES) {
+    if (scope === value) return scope;
+  }
+  return undefined;
+}
+
 /** 一个 Web session 的持久化记录（只存哈希）。 */
 export interface SessionRecord {
   readonly sessionHash: string;
   readonly userId: string;
-  readonly scope: "owner" | "viewer";
+  readonly scope: WebSessionScope;
   readonly csrfToken: string;
   readonly expiresAt: number;
 }
@@ -234,6 +253,134 @@ function applyMigrations(db: DatabaseSync, current: number): void {
         CHECK (policy IN ('interactive', 'watch-only'));
     `);
   }
+  if (current < 5) {
+    migrateToV5(db);
+  }
+  if (current < 6) {
+    migrateToV6(db);
+  }
+}
+
+/**
+ * Проверить, что `subject_id` в `users` уникальны, перед созданием индекса.
+ *
+ * Автоматически переименовывать `subject_id` нельзя: это ключ ACL
+ * `relay:default:<subjectId>`, и молчаливая смена лишила бы пользователя доступа
+ * к его шарам. Поэтому миграция останавливается с понятной ошибкой.
+ * @param db - открытая база внутри транзакции миграции.
+ * @throws {Error} если найдены дубликаты `subject_id`.
+ */
+function assertUniqueSubjectIds(db: DatabaseSync): void {
+  const rows = db
+    .prepare(
+      `SELECT subject_id, user_id
+         FROM users
+        WHERE subject_id IN (
+          SELECT subject_id FROM users GROUP BY subject_id HAVING COUNT(*) > 1
+        )
+        ORDER BY subject_id, user_id`,
+    )
+    .all() as { subject_id: string; user_id: string }[];
+  const duplicate = rows[0];
+  if (duplicate === undefined) return;
+  // Список id сортируется запросом, поэтому текст ошибки детерминирован.
+  const ids = rows
+    .filter((row) => row.subject_id === duplicate.subject_id)
+    .map((row) => row.user_id);
+  throw new Error(
+    `migration 5 failed: duplicate subject_id ${JSON.stringify(duplicate.subject_id)} in users: ${ids.join(", ")}; merge or rename one of them`,
+  );
+}
+
+/**
+ * v5: мягкое удаление пользователей, сквозная уникальность `subject_id`
+ * (включая удалённых), область сессии `admin` и приглашения.
+ *
+ * `web_sessions` пересобирается целиком: SQLite не умеет менять `CHECK`, а
+ * ослабить его до `('owner', 'viewer', 'admin')` нужно без потери живых сессий —
+ * строки переносятся `INSERT ... SELECT`, поэтому после апгрейда никто не слетает.
+ * `user_invites` — самостоятельные записи-«заготовки» аккаунтов: внешних ключей
+ * на `users` нет, `used_by` лишь текстовая ссылка на созданный аккаунт для
+ * аудита, поэтому `purge` пользователя приглашения не каскадирует.
+ * @param db - открытая база внутри транзакции миграции.
+ */
+function migrateToV5(db: DatabaseSync): void {
+  assertUniqueSubjectIds(db);
+  db.exec(`
+    ALTER TABLE users ADD COLUMN deleted_at INTEGER;
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_users_subject ON users(subject_id);
+
+    CREATE TABLE web_sessions_v5 (
+      session_hash TEXT PRIMARY KEY,
+      user_id      TEXT NOT NULL,
+      scope        TEXT NOT NULL CHECK (scope IN ('owner', 'viewer', 'admin')),
+      csrf_token   TEXT NOT NULL,
+      expires_at   INTEGER NOT NULL
+    );
+    INSERT INTO web_sessions_v5 (session_hash, user_id, scope, csrf_token, expires_at)
+      SELECT session_hash, user_id, scope, csrf_token, expires_at FROM web_sessions;
+    DROP TABLE web_sessions;
+    ALTER TABLE web_sessions_v5 RENAME TO web_sessions;
+    CREATE INDEX IF NOT EXISTS idx_web_sessions_user ON web_sessions(user_id);
+
+    CREATE TABLE IF NOT EXISTS user_invites (
+      invite_id  TEXT PRIMARY KEY,
+      token_hash TEXT NOT NULL UNIQUE,
+      created_by TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      used_at    INTEGER,
+      used_by    TEXT,
+      revoked_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_invites_created ON user_invites(created_at);
+  `);
+}
+
+/**
+ * v6: привязанные альтернативные способы входа и одноразовые challenge (§2.3).
+ *
+ * Миграция аддитивная — только `CREATE TABLE/INDEX IF NOT EXISTS`, данные не
+ * переписываются: существующие аккаунты остаются «только с паролем»
+ * (`user_auth_methods` пуста, `hasCredential` = `passwordHash !== undefined`).
+ * Уникальный `idx_user_auth_methods_external` — ключ между аккаунтами (источник
+ * `external-id-taken`), `PRIMARY KEY (user_id, method, external_id)` даёт
+ * идемпотентность привязки; `ON DELETE CASCADE` — жёсткий `purge` уносит
+ * привязки, а мягкое удаление строку не трогает (привязки остаются, вход
+ * блокируется проверкой «аккаунт удалён»). `auth_challenges` — короткоживущие
+ * технические строки (TTL 5 мин), их чистит `prune(now)`.
+ * @param db - открытая база внутри транзакции миграции.
+ */
+function migrateToV6(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS user_auth_methods (
+      user_id      TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+      method       TEXT NOT NULL,
+      external_id  TEXT NOT NULL,
+      created_at   INTEGER NOT NULL,
+      last_used_at INTEGER,
+      PRIMARY KEY (user_id, method, external_id)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_user_auth_methods_external
+      ON user_auth_methods(method, external_id);
+    CREATE INDEX IF NOT EXISTS idx_user_auth_methods_user ON user_auth_methods(user_id);
+
+    CREATE TABLE IF NOT EXISTS auth_challenges (
+      challenge_id TEXT PRIMARY KEY,
+      method       TEXT NOT NULL,
+      nonce        TEXT NOT NULL,
+      purpose      TEXT NOT NULL CHECK (purpose IN ('login', 'link', 'register')),
+      scope        TEXT CHECK (scope IS NULL OR scope IN ('owner', 'viewer', 'admin')),
+      user_id      TEXT,
+      invite_id    TEXT,
+      return_to    TEXT,
+      created_at   INTEGER NOT NULL,
+      expires_at   INTEGER NOT NULL,
+      consumed_at  INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_auth_challenges_expires ON auth_challenges(expires_at);
+  `);
 }
 
 /** 空字符串按「没有该值」存 NULL，避免用空串覆盖已持久化的展示事实。 */
@@ -811,16 +958,23 @@ export class SessionStore {
       );
   }
 
-  /** 按哈希读取一个未过期的 session。 */
+  /**
+   * 按哈希读取一个未过期的 session.
+   *
+   * `scope` разбирается по белому списку: строка с неизвестным значением не
+   * читается вовсе (fail-closed), а не превращается в `viewer`.
+   */
   get(sessionHash: string, now: number): SessionRecord | undefined {
     const row = this.db
       .prepare("SELECT * FROM web_sessions WHERE session_hash = ?")
       .get(sessionHash) as Record<string, unknown> | undefined;
     if (row === undefined) return undefined;
+    const scope = parseSessionScope(row["scope"]);
+    if (scope === undefined) return undefined;
     const record: SessionRecord = {
       sessionHash: String(row["session_hash"]),
       userId: String(row["user_id"]),
-      scope: row["scope"] === "owner" ? "owner" : "viewer",
+      scope,
       csrfToken: String(row["csrf_token"]),
       expiresAt: Number(row["expires_at"]),
     };
@@ -942,6 +1096,8 @@ export interface StoredUser {
   readonly providerId: string;
   readonly tenantId: string;
   readonly disabled: boolean;
+  /** Момент мягкого удаления; `undefined` — аккаунт активен. */
+  readonly deletedAt?: number | undefined;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -956,6 +1112,11 @@ export interface CreateUserInput {
   readonly providerId?: string;
   readonly tenantId?: string;
   readonly disabled?: boolean;
+  /**
+   * Привязки внешних ключей, создаваемые в той же транзакции, что и аккаунт
+   * (`user_auth_methods`, §1.4, §7.6). Конфликт ключа откатывает всё создание.
+   */
+  readonly authMethods?: readonly ImportAuthMethod[];
   readonly now: number;
 }
 
@@ -963,6 +1124,46 @@ export interface CreateUserInput {
 export interface UserProfilePatch {
   readonly displayName?: string;
   readonly disabled?: boolean;
+}
+
+/** Итог импорта пользователей из users.yaml. */
+export interface ImportUsersResult {
+  /** Сколько записей добавлено. */
+  readonly added: number;
+  /** Сколько записей пропущено (id или subject_id уже заняты). */
+  readonly skipped: number;
+}
+
+/** Внешний ключ, импортируемый вместе с пользователем (§1.4). */
+export interface ImportAuthMethod {
+  /** id метода (`nostr`). */
+  readonly method: string;
+  /** Канонический внешний id: для `nostr` — hex pubkey в нижнем регистре. */
+  readonly externalId: string;
+}
+
+/**
+ * Запись импорта пользователя: данные аккаунта плюс необязательные привязки
+ * внешних ключей (`user_auth_methods` пишутся в той же транзакции, §1.4).
+ */
+export type ImportUserRecord = Omit<CreateUserInput, "now">;
+
+/** Расширенный код ошибки SQLite «UNIQUE constraint failed» (SQLITE_CONSTRAINT_UNIQUE). */
+const SQLITE_CONSTRAINT_UNIQUE = 2067;
+
+/**
+ * Нарушение уникальности `users.subject_id` (а не любая ошибка SQLite).
+ *
+ * Отличать важно: ошибка триггера или сбоя диска должна ронять весь импорт (с
+ * откатом транзакции), а занятый `subject_id` — только пропускать одну запись.
+ */
+function isUniqueSubjectError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const errcode = (error as { errcode?: unknown }).errcode;
+  return (
+    errcode === SQLITE_CONSTRAINT_UNIQUE &&
+    error.message.includes("users.subject_id")
+  );
 }
 
 /** Пользователи и их роли в SQLite. */
@@ -973,12 +1174,32 @@ export class UserStore {
    * Создать пользователя вместе с ролями.
    * @param input - данные пользователя.
    * @throws {Error} если пользователь с таким id уже существует.
+   * @throws {Error} если `subject_id` уже занят (уникальность сквозная, включая
+   *   мягко удалённых пользователей).
    */
   create(input: CreateUserInput): void {
+    this.transaction(() => {
+      this.createInternal(input);
+    });
+  }
+
+  /**
+   * Выполнить синхронную работу в транзакции.
+   *
+   * Если транзакция уже открыта вызывающим кодом (например, `InviteStore.consume`
+   * внутри своей транзакции активирует аккаунт и зовёт `setRoles`), вложенный
+   * `BEGIN` невозможен: тогда работа идёт в чужой транзакции, а её откат остаётся
+   * на ответственности внешнего вызова.
+   * @param work - синхронная работа.
+   * @returns результат работы.
+   */
+  private transaction<T>(work: () => T): T {
+    if (this.db.isTransaction) return work();
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      this.createInternal(input);
+      const result = work();
       this.db.exec("COMMIT");
+      return result;
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
@@ -1007,10 +1228,29 @@ export class UserStore {
         input.now,
       );
     this.setRolesInternal(input.userId, input.roles);
+    for (const binding of input.authMethods ?? []) {
+      this.insertImportedAuthMethod(input.userId, binding, input.now);
+    }
   }
 
-  /** Найти пользователя по id. */
+  /**
+   * Найти активного пользователя по id.
+   *
+   * Мягко удалённые аккаунты не видны: через `get` идут все пути аутентификации
+   * (`UserDirectory.find`, `viewerPrincipalOf`), поэтому удалённый не может войти
+   * и не получает прав (`capabilitiesOf` → `NO_CAPABILITIES`). Для админ-контура
+   * есть {@link UserStore.find}.
+   */
   get(userId: string): StoredUser | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM users WHERE user_id = ? AND deleted_at IS NULL")
+      .get(userId) as Record<string, unknown> | undefined;
+    if (row === undefined) return undefined;
+    return this.toStoredUser(row);
+  }
+
+  /** Найти пользователя по id в любом состоянии, включая мягко удалённых. */
+  find(userId: string): StoredUser | undefined {
     const row = this.db
       .prepare("SELECT * FROM users WHERE user_id = ?")
       .get(userId) as Record<string, unknown> | undefined;
@@ -1018,19 +1258,52 @@ export class UserStore {
     return this.toStoredUser(row);
   }
 
-  /** Все пользователи, отсортированные по id. */
+  /**
+   * Найти пользователя по `subject_id` в любом состоянии.
+   *
+   * Нужен для проверки уникальности: `subject_id` занимается и удалённым
+   * аккаунтом, поэтому коллизию нельзя определять через {@link UserStore.get}.
+   */
+  findBySubjectId(subjectId: string): StoredUser | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM users WHERE subject_id = ?")
+      .get(subjectId) as Record<string, unknown> | undefined;
+    if (row === undefined) return undefined;
+    return this.toStoredUser(row);
+  }
+
+  /** Активные пользователи, отсортированные по id. */
   list(): StoredUser[] {
     const rows = this.db
-      .prepare("SELECT * FROM users ORDER BY user_id")
+      .prepare("SELECT * FROM users WHERE deleted_at IS NULL ORDER BY user_id")
       .all() as Record<string, unknown>[];
     return rows.map((row) => this.toStoredUser(row));
   }
 
-  /** Есть ли у пользователя роль. */
+  /** Мягко удалённые пользователи, отсортированные по id. */
+  listDeleted(): StoredUser[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM users WHERE deleted_at IS NOT NULL ORDER BY user_id",
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map((row) => this.toStoredUser(row));
+  }
+
+  /**
+   * Есть ли у активного пользователя роль.
+   *
+   * Удалённый аккаунт для проверок не существует — его роли не видны, как и он
+   * сам в `get`. `countWithRole` при этом по-прежнему считает строки `user_roles`
+   * целиком (отчётный счётчик); guard опирается на `countActiveWithCapability`.
+   */
   hasRole(userId: string, role: UserRole): boolean {
     const row = this.db
       .prepare(
-        "SELECT 1 AS present FROM user_roles WHERE user_id = ? AND role = ?",
+        `SELECT 1 AS present
+           FROM user_roles r
+           JOIN users u ON u.user_id = r.user_id
+          WHERE r.user_id = ? AND r.role = ? AND u.deleted_at IS NULL`,
       )
       .get(userId, role) as { present: number } | undefined;
     return row !== undefined;
@@ -1041,9 +1314,11 @@ export class UserStore {
    *
    * Отключённый аккаунт прав не имеет вовсе (`banned: true` — «аутентификация
    * запрещена полностью»), даже если роли в таблице остались: иначе disable был бы
-   * косметикой, а живая сессия продолжала бы работать.
+   * косметикой, а живая сессия продолжала бы работать. Мягко удалённый аккаунт не
+   * виден `get` и получает `NO_CAPABILITIES` — как несуществующий.
    * @param userId - id пользователя.
-   * @returns capability-матрица; `NO_CAPABILITIES` для неизвестного/отключённого.
+   * @returns capability-матрица; `NO_CAPABILITIES` для неизвестного/удалённого/
+   *   отключённого.
    */
   capabilitiesOf(userId: string): RoleCapabilities {
     const user = this.get(userId);
@@ -1052,7 +1327,13 @@ export class UserStore {
     return capabilitiesOf(user.roles);
   }
 
-  /** Сколько пользователей имеют данную роль (без учёта disabled). */
+  /**
+   * Сколько строк `user_roles` имеют данную роль (отчётный счётчик).
+   *
+   * Считает все строки, включая отключённых и мягко удалённых пользователей: это
+   * счётчик для отчётов, а не guard. «Последний носитель» считается через
+   * {@link UserStore.countActiveWithCapability}.
+   */
   countWithRole(role: UserRole): number {
     const row = this.db
       .prepare("SELECT COUNT(*) AS n FROM user_roles WHERE role = ?")
@@ -1068,7 +1349,8 @@ export class UserStore {
    * Носители считаются по capability, а не по имени роли: «последний owner» — это
    * последний, кто может авторизовать хост, а отключённые и забаненные аккаунты
    * считать нельзя (иначе disable последнего owner'а прошёл бы как «владелец ещё
-   * есть», и управлять релеем стало бы некем).
+   * есть», и управлять релеем стало бы некем). Мягко удалённых в `list()` нет
+   * вовсе, поэтому они тоже не считаются.
    * @param capability - имя capability из матрицы ролей.
    * @returns число активных носителей.
    */
@@ -1092,11 +1374,41 @@ export class UserStore {
   }
 
   /**
+   * Есть ли у активного аккаунта хоть один способ входа (§1.7).
+   *
+   * `true`, если задан пароль (`password_hash IS NOT NULL`) или привязан хотя бы
+   * один альтернативный способ (`user_auth_methods`). Неизвестный или мягко
+   * удалённый аккаунт → `false`. Это единственное определение «аккаунт
+   * активирован»: на него смотрят бейдж `pending activation` в панели и скрытие
+   * формы пароля в профиле.
+   * @param userId - id пользователя.
+   * @returns есть ли способ входа.
+   */
+  hasCredential(userId: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS present
+           FROM users u
+          WHERE u.user_id = ?
+            AND u.deleted_at IS NULL
+            AND (
+              u.password_hash IS NOT NULL
+              OR EXISTS (
+                SELECT 1 FROM user_auth_methods m WHERE m.user_id = u.user_id
+              )
+            )`,
+      )
+      .get(userId) as { present: number } | undefined;
+    return row !== undefined;
+  }
+
+  /**
    * Обновить профиль (displayName, disabled).
    *
    * Отключение гасит и веб-сессии пользователя в той же транзакции: иначе после
    * `enable` старые cookie оживали бы, а до `enable` их всё равно отсекает
    * `capabilitiesOf()` (disabled → без прав). Включение обратно требует нового входа.
+   * Мягко удалённый аккаунт не обновляется (`deleted_at IS NULL` в `WHERE`).
    * @param userId - id пользователя.
    * @param patch - изменения.
    * @param now - текущее время.
@@ -1114,53 +1426,106 @@ export class UserStore {
       values.push(patch.disabled ? 1 : 0);
     }
     values.push(userId);
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    return this.transaction(() => {
       const result = this.db
-        .prepare(`UPDATE users SET ${fields.join(", ")} WHERE user_id = ?`)
+        .prepare(
+          `UPDATE users SET ${fields.join(", ")} WHERE user_id = ? AND deleted_at IS NULL`,
+        )
         .run(...values);
       if (patch.disabled === true) {
         this.db
           .prepare("DELETE FROM web_sessions WHERE user_id = ?")
           .run(userId);
       }
-      this.db.exec("COMMIT");
       return Number(result.changes) > 0;
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
-  /** Заменить хеш пароля. */
+  /**
+   * Заменить хеш пароля.
+   *
+   * Мягко удалённый аккаунт не меняется: `false`, как у несуществующего.
+   */
   setPasswordHash(userId: string, hash: string, now: number): boolean {
     const result = this.db
       .prepare(
-        "UPDATE users SET password_hash = ?, updated_at = ? WHERE user_id = ?",
+        "UPDATE users SET password_hash = ?, updated_at = ? WHERE user_id = ? AND deleted_at IS NULL",
       )
       .run(hash, now, userId);
     return Number(result.changes) > 0;
   }
 
-  /** Заменить набор ролей целиком. */
+  /**
+   * Заменить набор ролей целиком.
+   *
+   * Удалённый аккаунт ролей не меняет: `false`, как у несуществующего.
+   */
   setRoles(userId: string, roles: readonly UserRole[], now: number): boolean {
     if (this.get(userId) === undefined) return false;
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    return this.transaction(() => {
       this.setRolesInternal(userId, roles);
       this.db
         .prepare("UPDATE users SET updated_at = ? WHERE user_id = ?")
         .run(now, userId);
-      this.db.exec("COMMIT");
       return true;
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   /**
-   * Удалить пользователя (роли уходят каскадом).
+   * Мягко удалить пользователя: строка остаётся, роли сохраняются.
+   *
+   * `deleted_at` скрывает аккаунт от `get`/`list`/`capabilitiesOf` и от импорта
+   * YAML, но `subject_id` остаётся занятым (уникальный индекс), а восстановление
+   * возвращает пользователя с прежними ролями и паролем.
+   *
+   * Веб-сессии уходят в той же транзакции. У `web_sessions` нет FK на `users`
+   * (сессии переживают перезапуск и не должны зависеть от PRAGMA), поэтому
+   * удалять их нужно здесь явно — иначе cookie удалённого аккаунта оставалась бы
+   * валидной для проверок, которые смотрят только в `web_sessions`.
+   * @param userId - id пользователя.
+   * @param now - текущее время.
+   * @returns был ли пользователь активен (повторное удаление → `false`).
+   */
+  softDelete(userId: string, now: number): boolean {
+    return this.transaction(() => {
+      const result = this.db
+        .prepare(
+          "UPDATE users SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND deleted_at IS NULL",
+        )
+        .run(now, now, userId);
+      if (Number(result.changes) === 0) return false;
+      this.db
+        .prepare("DELETE FROM web_sessions WHERE user_id = ?")
+        .run(userId);
+      return true;
+    });
+  }
+
+  /**
+   * Восстановить мягко удалённого пользователя.
+   *
+   * Сессии не возвращаются (они отозваны при удалении) — нужен новый вход.
+   * @param userId - id пользователя.
+   * @param now - текущее время.
+   * @returns был ли пользователь удалён (идемпотентно: активный → `false`).
+   */
+  restore(userId: string, now: number): boolean {
+    const result = this.db
+      .prepare(
+        "UPDATE users SET deleted_at = NULL, updated_at = ? WHERE user_id = ? AND deleted_at IS NOT NULL",
+      )
+      .run(now, userId);
+    return Number(result.changes) > 0;
+  }
+
+  /**
+   * Жёстко удалить пользователя (необратимо; роли уходят каскадом).
+   *
+   * Приглашения не затрагиваются: `user_invites` — самостоятельные записи без FK
+   * на `users`, поэтому `used_by` может указывать и на удалённого аккаунта.
+   *
+   * Штатный путь удаления — {@link UserStore.softDelete}; `purge` нужен только
+   * для CLI-команды `user purge` и в веб-панели не выставляется.
    *
    * Веб-сессии уходят вместе с ним в той же транзакции. У `web_sessions` нет FK на
    * `users` (сессии переживают перезапуск и не должны зависеть от PRAGMA), поэтому
@@ -1169,53 +1534,93 @@ export class UserStore {
    * @param userId - id пользователя.
    * @returns был ли пользователь.
    */
-  delete(userId: string): boolean {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+  purge(userId: string): boolean {
+    return this.transaction(() => {
       this.db
         .prepare("DELETE FROM web_sessions WHERE user_id = ?")
         .run(userId);
       const result = this.db
         .prepare("DELETE FROM users WHERE user_id = ?")
         .run(userId);
-      this.db.exec("COMMIT");
       return Number(result.changes) > 0;
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   /**
    * Импортировать пользователей, пропуская уже существующие.
    *
-   * Импорт атомарный: половинчатая загрузка оставила бы таблицу непустой, а
-   * `bootstrapUsersFromYaml` импортирует только в пустое хранилище — то есть
-   * недогруженный users.yaml больше никогда бы не применился. Ошибка → откат →
-   * следующий старт повторит импорт целиком.
+   * «Уже существует» проверяется через {@link UserStore.find}, то есть с учётом
+   * мягко удалённых: удалённый в панели аккаунт из users.yaml не воскресает и не
+   * перетирается. Запись с занятым `subject_id` тоже пропускается — иначе
+   * импорт падал бы на уникальном индексе.
+   *
+   * Импорт атомарный: половинчатая загрузка оставила бы таблицу неполной, а
+   * ошибка (например, сработавший триггер) откатывает всё и пробрасывается
+   * дальше — недогруженный users.yaml нельзя считать применённым. Пропуск
+   * duplicate-subject — не ошибка, а штатный исход.
    * @param records - импортируемые записи.
    * @param now - текущее время.
-   * @returns сколько пользователей реально добавлено.
+   * @returns сколько пользователей добавлено и сколько пропущено.
    */
   importUsers(
-    records: readonly Omit<CreateUserInput, "now">[],
+    records: readonly ImportUserRecord[],
     now: number,
-  ): number {
-    if (records.length === 0) return 0;
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      let imported = 0;
+  ): ImportUsersResult {
+    if (records.length === 0) return { added: 0, skipped: 0 };
+    return this.transaction(() => {
+      let added = 0;
+      let skipped = 0;
       for (const record of records) {
-        if (this.get(record.userId) !== undefined) continue;
-        this.createInternal({ ...record, now });
-        imported += 1;
+        if (
+          this.find(record.userId) !== undefined ||
+          this.findBySubjectId(record.subjectId) !== undefined
+        ) {
+          skipped += 1;
+          continue;
+        }
+        try {
+          this.createInternal({ ...record, now });
+          added += 1;
+        } catch (error) {
+          if (isUniqueSubjectError(error)) {
+            skipped += 1;
+            continue;
+          }
+          if (isUniqueAuthMethodError(error)) {
+            // Ключ занят другим аккаунтом (гонка): запись пропускается целиком,
+            // только что созданный пользователь откатывается вручную.
+            this.db.prepare("DELETE FROM users WHERE user_id = ?").run(record.userId);
+            skipped += 1;
+            continue;
+          }
+          throw error;
+        }
       }
-      this.db.exec("COMMIT");
-      return imported;
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+      return { added, skipped };
+    });
+  }
+
+  /**
+   * Привязать импортированный ключ к только что созданному пользователю.
+   *
+   * Пишется отдельно от `AuthMethodStore`, чтобы импорт оставался одной
+   * транзакцией `UserStore.importUsers` (§1.4): пользователь и его привязка
+   * появляются вместе или не появляются вовсе.
+   * @param userId - id созданного пользователя.
+   * @param binding - метод и канонический внешний ключ.
+   * @param now - текущее время.
+   */
+  private insertImportedAuthMethod(
+    userId: string,
+    binding: ImportAuthMethod,
+    now: number,
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO user_auth_methods (user_id, method, external_id, created_at, last_used_at)
+         VALUES (?, ?, ?, ?, NULL)`,
+      )
+      .run(userId, binding.method, binding.externalId, now);
   }
 
   private toStoredUser(row: Record<string, unknown>): StoredUser {
@@ -1232,6 +1637,10 @@ export class UserStore {
       providerId: String(row["provider_id"]),
       tenantId: String(row["tenant_id"]),
       disabled: Number(row["disabled"]) === 1,
+      deletedAt:
+        row["deleted_at"] === null || row["deleted_at"] === undefined
+          ? undefined
+          : Number(row["deleted_at"]),
       createdAt: Number(row["created_at"]),
       updatedAt: Number(row["updated_at"]),
     };
@@ -1253,6 +1662,624 @@ export class UserStore {
   }
 }
 
+/**
+ * Приглашение — самостоятельная запись-«заготовка» аккаунта.
+ *
+ * Ни логина, ни ролей, ни пароля в ней нет: их пользователь выбирает сам при
+ * регистрации. `usedBy` — логин аккаунта, созданного по этой ссылке; ссылка
+ * текстовая, поэтому приглашение переживает `purge` пользователя.
+ */
+export interface InviteRecord {
+  readonly inviteId: string;
+  readonly createdBy: string;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly usedAt?: number | undefined;
+  readonly usedBy?: string | undefined;
+  readonly revokedAt?: number | undefined;
+}
+
+/**
+ * Данные нового приглашения: запись и хеш токена.
+ *
+ * `tokenHash` — SHA-256 от токена ссылки (`hashToken`); сам токен нигде не
+ * хранится и в чтении не возвращается.
+ */
+export interface NewInviteRecord {
+  readonly inviteId: string;
+  readonly tokenHash: string;
+  readonly createdBy: string;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+}
+
+/** Сколько живёт терминальное приглашение до чистки — 90 суток, как у аудита. */
+export const INVITE_RETENTION_MS = 90 * 24 * 3600_000;
+
+function toInviteRecord(row: Record<string, unknown>): InviteRecord {
+  return {
+    inviteId: String(row["invite_id"]),
+    createdBy: String(row["created_by"]),
+    createdAt: Number(row["created_at"]),
+    expiresAt: Number(row["expires_at"]),
+    usedAt:
+      row["used_at"] === null || row["used_at"] === undefined
+        ? undefined
+        : Number(row["used_at"]),
+    usedBy:
+      typeof row["used_by"] === "string" && row["used_by"] !== ""
+        ? row["used_by"]
+        : undefined,
+    revokedAt:
+      row["revoked_at"] === null || row["revoked_at"] === undefined
+        ? undefined
+        : Number(row["revoked_at"]),
+  };
+}
+
+/**
+ * Приглашения на регистрацию.
+ *
+ * Хранится только SHA-256 токена (как и у сессий): утечка БД не даёт готовых
+ * ссылок. Статус приглашения не хранится, а выводится из `used_at`,
+ * `revoked_at` и `expires_at` — так он не может разойтись с фактами.
+ * Приглашение — самостоятельная заготовка аккаунта: логин, пароль и роли
+ * пользователь выбирает сам при регистрации, поэтому записи не привязаны к
+ * строке `users` (внешних ключей нет).
+ */
+export class InviteStore {
+  constructor(private readonly db: DatabaseSync) {}
+
+  /** Сохранить новое приглашение. */
+  create(input: NewInviteRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO user_invites (invite_id, token_hash, created_by, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.inviteId,
+        input.tokenHash,
+        input.createdBy,
+        input.createdAt,
+        input.expiresAt,
+      );
+  }
+
+  /** Найти приглашение по хешу токена из ссылки. */
+  getByTokenHash(tokenHash: string): InviteRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM user_invites WHERE token_hash = ?")
+      .get(tokenHash) as Record<string, unknown> | undefined;
+    return row === undefined ? undefined : toInviteRecord(row);
+  }
+
+  /** Найти приглашение по id. */
+  getById(inviteId: string): InviteRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM user_invites WHERE invite_id = ?")
+      .get(inviteId) as Record<string, unknown> | undefined;
+    return row === undefined ? undefined : toInviteRecord(row);
+  }
+
+  /** Все приглашения, новые сверху (панель, CLI). */
+  list(): InviteRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM user_invites
+          ORDER BY created_at DESC, rowid DESC`,
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map(toInviteRecord);
+  }
+
+  /**
+   * Отозвать приглашение.
+   *
+   * Отзывается только `pending`: уже использованное, отозванное или истёкшее
+   * менять нельзя — история должна остаться фактом.
+   * @param inviteId - id приглашения.
+   * @param now - текущее время.
+   * @returns `true`, если приглашение было `pending` и отозвано.
+   */
+  revoke(inviteId: string, now: number): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE user_invites SET revoked_at = ?
+          WHERE invite_id = ?
+            AND used_at IS NULL
+            AND revoked_at IS NULL
+            AND expires_at > ?`,
+      )
+      .run(now, inviteId, now);
+    return Number(result.changes) === 1;
+  }
+
+  /**
+   * Удалить терминальные приглашения старше {@link INVITE_RETENTION_MS}.
+   *
+   * Терминальным считается `used`, `revoked` или `expired`; момент наступления
+   * терминального состояния — `COALESCE(used_at, revoked_at, expires_at)`.
+   * @param now - текущее время.
+   * @returns сколько приглашений удалено.
+   */
+  prune(now: number): number {
+    const result = this.db
+      .prepare(
+        `DELETE FROM user_invites
+          WHERE COALESCE(used_at, revoked_at, expires_at) <= ?`,
+      )
+      .run(now - INVITE_RETENTION_MS);
+    return Number(result.changes);
+  }
+
+  /**
+   * Атомарно активировать приглашение.
+   *
+   * `BEGIN IMMEDIATE` берёт блокировку записи с самого начала: между проверкой
+   * «ещё не использовано» и простановкой `used_at` не может вклиниться ни второй
+   * процесс релея, ни параллельный CLI. `onValid` выполняется в этой же
+   * транзакции и обязан быть синхронным: он создаёт аккаунт и возвращает его
+   * `userId`, который пишется в `used_by`. Если `onValid` бросит, откатится всё —
+   * и приглашение останется `pending`, и созданная строка пользователя.
+   * @param tokenHash - хеш токена из ссылки.
+   * @param now - текущее время.
+   * @param onValid - синхронное создание аккаунта; возвращает его `userId`.
+   * @returns `userId` созданного аккаунта, если приглашение было валидно и
+   *   использовано; иначе (нет записи, истекло, отозвано, использовано, ошибка
+   *   `onValid`) — `undefined`.
+   */
+  consume(
+    tokenHash: string,
+    now: number,
+    onValid: () => string,
+  ): string | undefined {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const invite = this.getByTokenHash(tokenHash);
+      if (
+        invite === undefined ||
+        invite.usedAt !== undefined ||
+        invite.revokedAt !== undefined ||
+        invite.expiresAt <= now
+      ) {
+        this.db.exec("ROLLBACK");
+        return undefined;
+      }
+      const userId = onValid();
+      this.db
+        .prepare(
+          "UPDATE user_invites SET used_at = ?, used_by = ? WHERE invite_id = ?",
+        )
+        .run(now, userId, invite.inviteId);
+      this.db.exec("COMMIT");
+      return userId;
+    } catch {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      return undefined;
+    }
+  }
+}
+
+/** Привязанный альтернативный способ входа (§2.4). */
+export interface AuthMethodRecord {
+  readonly userId: string;
+  readonly method: string;
+  /** Канонический внешний id: для `nostr` — hex pubkey в нижнем регистре. */
+  readonly externalId: string;
+  readonly createdAt: number;
+  readonly lastUsedAt?: number | undefined;
+}
+
+/** Назначение одноразового challenge (§1.9). */
+export type AuthChallengePurpose = "login" | "link" | "register";
+
+/** Одноразовый challenge для входа по внешнему ключу (§2.4). */
+export interface AuthChallengeRecord {
+  readonly challengeId: string;
+  readonly method: string;
+  readonly nonce: string;
+  readonly purpose: AuthChallengePurpose;
+  /** Область будущей сессии (`login`). */
+  readonly scope?: WebSessionScope | undefined;
+  /** `link` — чей профиль; `register` — приглашённый после успеха. */
+  readonly userId?: string | undefined;
+  /** `register` — id приглашения. */
+  readonly inviteId?: string | undefined;
+  /** `login` — куда вернуть браузер. */
+  readonly returnTo?: string | undefined;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly consumedAt?: number | undefined;
+}
+
+/** Данные нового challenge (`AuthChallengeStore.create`). */
+export interface NewAuthChallengeRecord {
+  readonly challengeId: string;
+  readonly method: string;
+  readonly nonce: string;
+  readonly purpose: AuthChallengePurpose;
+  readonly scope?: WebSessionScope | undefined;
+  readonly userId?: string | undefined;
+  readonly inviteId?: string | undefined;
+  readonly returnTo?: string | undefined;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+}
+
+/** 把 `user_auth_methods` 的一行映射为记录。 */
+function toAuthMethodRecord(row: Record<string, unknown>): AuthMethodRecord {
+  const lastUsedAt = row["last_used_at"];
+  return {
+    userId: String(row["user_id"]),
+    method: String(row["method"]),
+    externalId: String(row["external_id"]),
+    createdAt: Number(row["created_at"]),
+    ...(lastUsedAt === null || lastUsedAt === undefined
+      ? {}
+      : { lastUsedAt: Number(lastUsedAt) }),
+  };
+}
+
+/**
+ * Проверить, что ошибка — конфликт уникальности `user_auth_methods`.
+ *
+ * Уникальны и `PRIMARY KEY (user_id, method, external_id)`, и индекс
+ * `idx_user_auth_methods_external (method, external_id)`; SQLite сообщает об
+ * обоих как `UNIQUE constraint failed: user_auth_methods.<колонка>…`.
+ * @param error - пойманная ошибка.
+ * @returns ошибка уникальности таблицы привязок.
+ */
+function isUniqueAuthMethodError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return error.message.includes("UNIQUE constraint failed: user_auth_methods.");
+}
+
+/**
+ * Хранилище привязанных альтернативных способов входа (`user_auth_methods`, §2.4).
+ *
+ * Строка — публичный ключ пользователя (`external_id`); приватные ключи, seed и
+ * подписи сюда не попадают никогда. `link` идемпотентен для той же пары, а ключ,
+ * занятый другим аккаунтом, даёт `'conflict'` (уникальный индекс
+ * `idx_user_auth_methods_external`).
+ */
+export class AuthMethodStore {
+  constructor(private readonly db: DatabaseSync) {}
+
+  /**
+   * Привязки пользователя.
+   * @param userId - id пользователя.
+   * @returns привязки в порядке появления.
+   */
+  listByUser(userId: string): AuthMethodRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM user_auth_methods
+          WHERE user_id = ?
+          ORDER BY created_at, method, external_id`,
+      )
+      .all(userId) as Record<string, unknown>[];
+    return rows.map(toAuthMethodRecord);
+  }
+
+  /**
+   * Владелец внешнего ключа.
+   * @param method - id метода (`nostr`).
+   * @param externalId - канонический внешний id.
+   * @returns id пользователя или undefined, если ключ не привязан.
+   */
+  findUserIdByExternalId(method: string, externalId: string): string | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT user_id FROM user_auth_methods WHERE method = ? AND external_id = ?",
+      )
+      .get(method, externalId) as { user_id: string } | undefined;
+    return row?.user_id;
+  }
+
+  /**
+   * Привязать внешний ключ к аккаунту.
+   *
+   * Идемпотентно для той же пары (`'exists'`); гонка за ключ разрешается
+   * уникальным индексом: `UNIQUE` на `INSERT` → перечитать владельца →
+   * `'conflict'`, если ключ достался другому аккаунту.
+   * @param userId - id пользователя (должен существовать: внешний ключ).
+   * @param method - id метода.
+   * @param externalId - канонический внешний id.
+   * @param now - текущее время.
+   * @returns `'created'`, `'exists'` или `'conflict'`.
+   */
+  link(
+    userId: string,
+    method: string,
+    externalId: string,
+    now: number,
+  ): "created" | "exists" | "conflict" {
+    const existing = this.db
+      .prepare(
+        `SELECT 1 AS present FROM user_auth_methods
+          WHERE user_id = ? AND method = ? AND external_id = ?`,
+      )
+      .get(userId, method, externalId) as { present: number } | undefined;
+    if (existing !== undefined) return "exists";
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO user_auth_methods (user_id, method, external_id, created_at, last_used_at)
+           VALUES (?, ?, ?, ?, NULL)`,
+        )
+        .run(userId, method, externalId, now);
+      return "created";
+    } catch (error) {
+      if (!isUniqueAuthMethodError(error)) throw error;
+      const owner = this.findUserIdByExternalId(method, externalId);
+      return owner === userId ? "exists" : "conflict";
+    }
+  }
+
+  /**
+   * Отвязать внешний ключ от аккаунта.
+   * @param userId - id пользователя.
+   * @param method - id метода.
+   * @param externalId - канонический внешний id.
+   * @returns была ли привязка (true — удалена).
+   */
+  unlink(userId: string, method: string, externalId: string): boolean {
+    const result = this.db
+      .prepare(
+        `DELETE FROM user_auth_methods
+          WHERE user_id = ? AND method = ? AND external_id = ?`,
+      )
+      .run(userId, method, externalId);
+    return Number(result.changes) === 1;
+  }
+
+  /**
+   * Отвязать ключ, не оставляя аккаунт без способа входа (§2.4, §7.6).
+   *
+   * Проверка «последнего способа» и удаление идут одной транзакцией
+   * `BEGIN IMMEDIATE`: два параллельных `unlink` (последний ключ и сброс пароля)
+   * не могут оба пройти проверку и оставить аккаунт без входа. Пароль — это
+   * `users.password_hash IS NOT NULL`; привязки считаются по `user_auth_methods`.
+   * @param userId - id пользователя.
+   * @param method - id метода.
+   * @param externalId - канонический внешний id.
+   * @returns `'unlinked'` — привязка удалена; `'not-found'` — такой привязки нет;
+   *   `'last-credential'` — это последний способ входа аккаунта.
+   */
+  unlinkGuarded(
+    userId: string,
+    method: string,
+    externalId: string,
+  ): "unlinked" | "not-found" | "last-credential" {
+    const run = (): "unlinked" | "not-found" | "last-credential" => {
+      const existing = this.db
+        .prepare(
+          `SELECT 1 AS present FROM user_auth_methods
+            WHERE user_id = ? AND method = ? AND external_id = ?`,
+        )
+        .get(userId, method, externalId) as { present: number } | undefined;
+      if (existing === undefined) return "not-found";
+      const row = this.db
+        .prepare("SELECT password_hash FROM users WHERE user_id = ?")
+        .get(userId) as { password_hash: string | null } | undefined;
+      const hasPassword =
+        row?.password_hash !== null && row?.password_hash !== undefined;
+      if (!hasPassword && this.countByUser(userId) <= 1) return "last-credential";
+      this.unlink(userId, method, externalId);
+      return "unlinked";
+    };
+    if (this.db.isTransaction) return run();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = run();
+      if (result === "unlinked") this.db.exec("COMMIT");
+      else this.db.exec("ROLLBACK");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * Отметить успешный вход по ключу.
+   * @param userId - id пользователя.
+   * @param method - id метода.
+   * @param externalId - канонический внешний id.
+   * @param now - текущее время.
+   */
+  touchLastUsed(
+    userId: string,
+    method: string,
+    externalId: string,
+    now: number,
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE user_auth_methods SET last_used_at = ?
+          WHERE user_id = ? AND method = ? AND external_id = ?`,
+      )
+      .run(now, userId, method, externalId);
+  }
+
+  /**
+   * Сколько привязок у аккаунта (для правила «нельзя отвязать последний способ», §7.6).
+   * @param userId - id пользователя.
+   * @returns число привязок.
+   */
+  countByUser(userId: string): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS n FROM user_auth_methods WHERE user_id = ?")
+      .get(userId) as { n: number };
+    return Number(row.n);
+  }
+
+  /**
+   * Какие методы встречаются в привязках (диагностика, `relay user methods`).
+   * @returns отсортированный список id методов.
+   */
+  listMethodIds(): string[] {
+    const rows = this.db
+      .prepare("SELECT DISTINCT method FROM user_auth_methods ORDER BY method")
+      .all() as { method: string }[];
+    return rows.map((row) => row.method);
+  }
+}
+
+/**
+ * Разобрать `purpose` строки `auth_challenges`.
+ * @param value - сырое значение из БД.
+ * @returns назначение или undefined для неизвестного значения (fail-closed).
+ */
+function parseChallengePurpose(value: unknown): AuthChallengePurpose | undefined {
+  if (value === "login" || value === "link" || value === "register") return value;
+  return undefined;
+}
+
+/** Необязательное число из строки БД: `NULL` → undefined. */
+function optionalNumber(value: unknown): number | undefined {
+  return value === null || value === undefined ? undefined : Number(value);
+}
+
+/** Необязательная строка из строки БД: `NULL` → undefined. */
+function optionalString(value: unknown): string | undefined {
+  return value === null || value === undefined ? undefined : String(value);
+}
+
+/**
+ * Разобрать строку `auth_challenges`.
+ *
+ * Строка с неизвестными `purpose`/`scope` не читается вовсе (fail-closed, как
+ * `parseSessionScope`): испорченная запись не должна выглядеть валидным
+ * challenge.
+ * @param row - строка таблицы.
+ * @returns запись или undefined для испорченных значений.
+ */
+function toAuthChallengeRecord(
+  row: Record<string, unknown>,
+): AuthChallengeRecord | undefined {
+  const purpose = parseChallengePurpose(row["purpose"]);
+  if (purpose === undefined) return undefined;
+  const rawScope = row["scope"];
+  const scope =
+    rawScope === null || rawScope === undefined
+      ? undefined
+      : parseSessionScope(rawScope);
+  if (rawScope !== null && rawScope !== undefined && scope === undefined) {
+    return undefined;
+  }
+  return {
+    challengeId: String(row["challenge_id"]),
+    method: String(row["method"]),
+    nonce: String(row["nonce"]),
+    purpose,
+    scope,
+    userId: optionalString(row["user_id"]),
+    inviteId: optionalString(row["invite_id"]),
+    returnTo: optionalString(row["return_to"]),
+    createdAt: Number(row["created_at"]),
+    expiresAt: Number(row["expires_at"]),
+    consumedAt: optionalNumber(row["consumed_at"]),
+  };
+}
+
+/**
+ * Хранилище одноразовых challenge для входа по внешнему ключу
+ * (`auth_challenges`, §2.4).
+ *
+ * Строки короткоживущие (TTL 5 минут, §1.9) и технические: nonce одноразовый,
+ * секретов в таблице нет. `markConsumed` атомарен (`changes === 1`), поэтому
+ * повторный `verify` того же challenge получает `false` и трактуется как
+ * `challenge-invalid`.
+ */
+export class AuthChallengeStore {
+  constructor(private readonly db: DatabaseSync) {}
+
+  /**
+   * Сохранить новый challenge.
+   * @param input - параметры challenge.
+   */
+  create(input: NewAuthChallengeRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO auth_challenges
+           (challenge_id, method, nonce, purpose, scope, user_id, invite_id, return_to,
+            created_at, expires_at, consumed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      )
+      .run(
+        input.challengeId,
+        input.method,
+        input.nonce,
+        input.purpose,
+        input.scope ?? null,
+        input.userId ?? null,
+        input.inviteId ?? null,
+        input.returnTo ?? null,
+        input.createdAt,
+        input.expiresAt,
+      );
+  }
+
+  /**
+   * Прочитать challenge по id.
+   * @param challengeId - id challenge.
+   * @returns запись или undefined (нет строки либо значения не читаются).
+   */
+  getById(challengeId: string): AuthChallengeRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM auth_challenges WHERE challenge_id = ?")
+      .get(challengeId) as Record<string, unknown> | undefined;
+    return row === undefined ? undefined : toAuthChallengeRecord(row);
+  }
+
+  /**
+   * Отметить challenge использованным (одноразовость, §1.9).
+   *
+   * `false` — challenge уже использован, истёк или его нет: гонку двух `verify`
+   * разрешает само условие `consumed_at IS NULL AND expires_at > ?`. Свою
+   * транзакцию метод открывает только вне уже начатой: вызов из `onValid`
+   * приглашения идёт внутри его транзакции и откатывается вместе с ней.
+   * @param challengeId - id challenge.
+   * @param now - текущее время.
+   * @returns `true`, если отметка применена этим вызовом.
+   */
+  markConsumed(challengeId: string, now: number): boolean {
+    const run = (): boolean => {
+      const result = this.db
+        .prepare(
+          `UPDATE auth_challenges SET consumed_at = ?
+            WHERE challenge_id = ? AND consumed_at IS NULL AND expires_at > ?`,
+        )
+        .run(now, challengeId, now);
+      return Number(result.changes) === 1;
+    };
+    if (this.db.isTransaction) return run();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const updated = run();
+      this.db.exec("COMMIT");
+      return updated;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * Удалить просроченные challenge (вызывается таймером чистки).
+   * @param now - текущее время.
+   * @returns сколько строк удалено.
+   */
+  prune(now: number): number {
+    const result = this.db
+      .prepare("DELETE FROM auth_challenges WHERE expires_at <= ?")
+      .run(now);
+    return Number(result.changes);
+  }
+}
+
 /** 一个 Relay 实例的全部存储句柄。 */
 export interface Stores {
   readonly db: DatabaseSync;
@@ -1262,6 +2289,9 @@ export interface Stores {
   readonly sessions: SessionStore;
   readonly audit: AuditStore;
   readonly users: UserStore;
+  readonly invites: InviteStore;
+  readonly authMethods: AuthMethodStore;
+  readonly authChallenges: AuthChallengeStore;
 }
 
 /**
@@ -1279,5 +2309,8 @@ export function openStores(path: string): Stores {
     sessions: new SessionStore(db),
     audit: new AuditStore(db),
     users: new UserStore(db),
+    invites: new InviteStore(db),
+    authMethods: new AuthMethodStore(db),
+    authChallenges: new AuthChallengeStore(db),
   };
 }

@@ -42,13 +42,23 @@ no anonymous viewer path.
 - Bounded resources: asset cache (64 MB), per-viewer/per-share stream limits with LRU eviction,
   request body and WebSocket payload caps, login rate limiting, stream idle TTL below the owner's.
 - SQLite storage (Node's built-in `node:sqlite`); credentials and sessions are stored hashed only.
-- User directory in SQLite with roles `owner`, `viewer`, `watch-only`, `banned`, `admin`; YAML is
-  imported once and can be exported again.
+- User directory in SQLite with roles `owner`, `viewer`, `watch-only` (deprecated), `banned`,
+  `admin`; `users.yaml` is merged on every start (new accounts are added, existing rows are never
+  overwritten) and can be exported again.
+- Web admin panel at `/__liveshare/admin-ui/*` (off by default): users, invitations, user card,
+  audit — with its own login for accounts holding the `admin` role.
+- Invite-only registration at `/__liveshare/register`: an admin issues a single-use link, the
+  recipient chooses their own login, password and roles.
+- Self-service profile at `/__liveshare/profile`: display name, password, roles and the
+  "Connect your DSH" setup block.
 - Admin REST API guarded by a separate `RELAY_ADMIN_TOKEN` (loopback-only by default); every
   admin action is audited.
 - Optional structured logging, disabled by default, with secret redaction.
 - Pluggable authentication: `local-password` today, with a documented provider contract reserved
   for OIDC/Keycloak, WebAuthn, magic-link and mTLS.
+- Optional key-based sign-in (Nostr, NIP-07 browser signer, `RELAY_AUTH_METHODS=nostr`): the browser
+  signs a one-time challenge and the relay verifies the signature (`secp256k1.schnorr`) — no
+  password, and the private key never leaves the browser.
 
 ## Requirements
 
@@ -116,7 +126,7 @@ HTTP.
 | `RELAY_DATABASE_PATH` | no | `./data/relay.db` | SQLite database file |
 | `RELAY_HOST` | no | `127.0.0.1` | Listen address |
 | `RELAY_PORT` | no | `8787` | Listen port |
-| `RELAY_PUBLIC_URL` | no | — | Public base URL; decides the `Secure` cookie flag. The relay does not build share links, DSH does. |
+| `RELAY_PUBLIC_URL` | no | — | Public base URL; decides the `Secure` cookie flag and is required for invite links (`${RELAY_PUBLIC_URL}/__liveshare/register?token=…`). The relay does not build share links, DSH does. |
 | `RELAY_TRUST_PROXY` | no | `false` | Trust `X-Forwarded-For` / `X-Forwarded-Proto` |
 | `RELAY_RELEASE_ID` | no | package version | Reported by `/health` and `/__liveshare/health` as `release_id` |
 | `RELAY_STREAM_IDLE_TTL_MS` | no | `90000` | Must be < 120000 (the owner's own TTL) |
@@ -135,18 +145,24 @@ HTTP.
 | `RELAY_LOGIN_WINDOW_MS` | no | `900000` | Login rate-limit window |
 | `RELAY_ADMIN_TOKEN` | no | — | Enables the admin API. Empty disables it (404). |
 | `RELAY_ADMIN_LOCALHOST_ONLY` | no | `true` | Restrict the admin API to loopback addresses (`127.0.0.0/8`, `::1`). With `RELAY_TRUST_PROXY` the client from `X-Forwarded-For` must be loopback too, so proxied requests need `false` (or an SSH tunnel). |
+| `RELAY_ADMIN_UI_ENABLED` | no | `false` | Enables the web admin panel `/__liveshare/admin-ui/*`. `false` answers `404` for everyone, admins included. |
+| `RELAY_INVITE_TTL_MS` | no | `604800000` | Default invite lifetime (7 days). Accepted range: 1 hour … 365 days; an invite may set its own lifetime within that range. |
 | `RELAY_LOG_ENABLED` | no | `false` | Enable structured logging. |
 | `RELAY_LOG_LEVEL` | no | `info` | `error` / `warn` / `info` / `debug` / `trace`. |
 | `RELAY_LOG_FORMAT` | no | `json` | `json` or `text`. |
 | `RELAY_LOG_DEST` | no | `stderr` | `stdout`, `stderr`, or a file path. |
 | `RELAY_LOG_INCLUDE_META` | no | `true` | Include request context (ip, userId, shareId). |
 | `RELAY_AUTH_PROVIDERS` | no | `local-password` | Enabled auth provider ids. |
+| `RELAY_AUTH_METHODS` | no | — (empty = off) | Comma-separated **alternative** sign-in methods: sign-in with a key the user owns (challenge–response, no password). Currently `nostr`. A method works only when listed here explicitly; an unknown id stops the start, and `nostr` requires a non-empty `RELAY_PUBLIC_URL` (the signed message carries the relay address — use the external `https://` URL). See “Sign in with Nostr” below. |
 
 ## User store and roles
 
-Users live in SQLite (`users` / `user_roles` tables). `users.yaml` is an import/export format: on
-first start, if the user table is empty and `RELAY_USERS_FILE` exists, it is imported once. After
-that, manage users with the CLI or the admin API. Regenerating the file does not overwrite users.
+Users live in SQLite (`users` / `user_roles` tables). `users.yaml` is an import/export format:
+**merged on every start** — new accounts are added, existing rows (including soft-deleted ones)
+are never overwritten, and duplicated `subject_id` values are skipped with a warning. So a demoted,
+banned or deleted account does not come back from a restart: restoring is an explicit action
+(`Restore` in the panel or `user restore`). Manage users afterwards with the CLI, the admin API or
+the web panel.
 
 ```yaml
 users:
@@ -167,11 +183,11 @@ Roles:
 
 | Role | Meaning |
 |---|---|
-| `owner` | May authorize a DSH host and publish shares. |
+| `owner` | May authorize a DSH host and publish shares; also shows the "Connect your DSH" block. In the self-service profile a user may grant or drop `owner` on their own. |
 | `viewer` | May sign in to read and interact with shared sessions. |
-| `watch-only` | May sign in, but the relay drops the session-input calls for this user on any share (read-only). |
+| `watch-only` | **Deprecated** — use the per-share policy instead (see “Share policy” below). May sign in, but the relay drops the session-input calls for this user on any share (read-only). |
 | `banned` | Authentication is refused outright. |
-| `admin` | Reserved administrator marker. It does **not** authenticate the admin API — the sole admin credential is `RELAY_ADMIN_TOKEN`. It only marks the account, and it counts for the last-admin guard below. |
+| `admin` | Opens the web admin panel `/__liveshare/admin-ui/*` when `RELAY_ADMIN_UI_ENABLED=true`. It does **not** authenticate the JSON admin API — the sole credential there is `RELAY_ADMIN_TOKEN`. It also counts for the last-admin guard below. |
 
 One account may hold several roles (an owner usually also reads its own shares). Startup only needs
 at least one user; the `owner` role is checked at login time.
@@ -181,8 +197,18 @@ capabilities: `user disable` deletes its web sessions in the same transaction, a
 lookup treats a disabled account as banned, so a stale cookie cannot view or interact even if it
 were somehow still around. `user export` writes `disabled: true` for such users and `user import`
 honours it. Exported scalars are written as plain values when safe and as JSON strings otherwise, so
-a `displayName` with spaces round-trips. First-start import is a single transaction: either the whole
-`users.yaml` lands or nothing does, and the next start retries.
+a `displayName` with spaces round-trips. The merge runs in a single transaction. A malformed file
+stops the start only while the user table is empty; with an existing table the error is logged
+(`users.import.failed`) and the relay keeps serving from the database.
+
+A user entry may also carry `nostrPubkey: npub1…` (64 hex characters are accepted too): a public key
+of a Nostr identity to link on import (`user_auth_methods`, method `nostr`). The link is created in
+the same transaction as the new account and **only for a new user** — existing rows are never
+overwritten, like any other field. The key must be free on the relay (a key already linked to another
+account makes the record skipped with a warning) and is validated at import: a malformed key stops
+the start while the user table is empty and skips the record with a warning otherwise. Linking to a
+method that is disabled in `RELAY_AUTH_METHODS` is allowed — the link sleeps until the method is
+enabled. `user export` writes the key back in the `npub1…` form.
 
 ### Share policy: interactive vs watch-only
 
@@ -270,24 +296,60 @@ The flat ACL snapshot returned by `GET /__liveshare/requests` also carries the c
 ### User CLI
 
 ```sh
-dsh-liveshare-relay user add <id> [--password <p>] [--display-name <n>] [--role <role>...]
-dsh-liveshare-relay user remove <id>
-dsh-liveshare-relay user list
+dsh-liveshare-relay user add <id> [--password <p>] [--no-password] [--npub <npub|hex>] [--display-name <n>] [--role <role>...]
+dsh-liveshare-relay user remove <id>            # soft delete: the row, roles and password are kept
+dsh-liveshare-relay user restore <id>           # bring a soft-deleted account back
+dsh-liveshare-relay user purge <id> --force     # permanent delete (irreversible, needs --force; also remove the entry from users.yaml)
+dsh-liveshare-relay user list [--deleted]       # active users / soft-deleted users
 dsh-liveshare-relay user reset-password <id> [--password <p>]
 dsh-liveshare-relay user set-role <id> --role <role> [--remove]
 dsh-liveshare-relay user disable <id>
 dsh-liveshare-relay user enable <id>
+dsh-liveshare-relay user invite [--ttl 30m|12h|7d]   # issue an invite link (needs RELAY_PUBLIC_URL)
+dsh-liveshare-relay user invites                     # list invites: id, created, expires, status, usedBy
+dsh-liveshare-relay user invite-revoke <inviteId>    # revoke a pending invite
 dsh-liveshare-relay user import <path>
 dsh-liveshare-relay user export <path>
+dsh-liveshare-relay user bind <id> <npub|hex> [--method nostr]    # link a sign-in key
+dsh-liveshare-relay user unbind <id> <npub|hex> [--method nostr]  # unlink a sign-in key
+dsh-liveshare-relay user methods <id>            # password: set|not set + linked keys
 dsh-liveshare-relay share set-policy <shareId> watch-only|interactive
 dsh-liveshare-relay share show-policy <shareId>
 ```
 
-When `--password` is omitted, a random password is generated and printed. The CLI refuses to remove,
-disable, ban or demote the last account that can still authorize a host (`owner`) or administer the
-relay (`admin`). Holders are counted by capability among **active** accounts: a disabled or banned
-account does not count, so the only working owner cannot be disabled, banned or deleted even if other
-owner rows exist.
+When `--password` is omitted, a random password is generated and printed. `--no-password` creates an
+account without a local password: it waits for activation until a password is assigned with
+`user reset-password` (or by an admin in the panel). `--role watch-only` / `set-role --role
+watch-only` still work but print `watch-only is deprecated; prefer per-share policy`; no web form
+offers that role any more. The CLI refuses to remove, disable, ban or demote the last account that
+can still authorize a host (`owner`) or administer the relay (`admin`). Holders are counted by
+capability among **active** accounts: a disabled or banned account does not count, so the only
+working owner cannot be disabled, banned or deleted even if other owner rows exist.
+
+`--npub` (or `user bind`) links a Nostr public key to the account; with `--npub` and no `--password`
+no password is generated at all — the account is activated by the key. `user bind`/`user unbind`
+accept `npub1…` or hex and print the canonical `npub1…`; a method known to the build may be linked
+even while it is disabled in `RELAY_AUTH_METHODS` (the link sleeps until the method is enabled).
+`user unbind` refuses to remove the last sign-in method of an account without a password
+(`last-credential`). `user methods <id>` prints `password: set|not set` and then one line per linked
+key (`method`, `npub1…`, linked, last used). `user import` links `nostrPubkey` from the file and
+`user export` writes it back as `npub1…`.
+
+### Soft deletion and restore
+
+`user remove` (the `Delete` button in the panel, `DELETE /__liveshare/admin/users/:id`) is a **soft
+delete**: the row, its roles and the password hash stay in the database, only `deleted_at` is set and
+the account's web sessions are dropped in the same transaction. A deleted account cannot sign in and
+is not re-imported from `users.yaml` on the next start. `user restore` (or `Restore` on the card in
+the panel's **Deleted** tab) brings it back with the same roles and password — a fresh sign-in is
+required because the old sessions are gone. `subject_id` uniqueness spans deleted rows too, so a
+freed login cannot be re-registered and re-bound to someone else's old ACL entries: the account must
+be restored. `user purge <id> --force` is the irreversible hard delete (roles and credentials go with
+it); it is CLI-only and the panel never offers it, and it prints a reminder that the row is gone for
+good. If the same login is still listed in `users.yaml`, the next start re-imports it as a new
+account (`bootstrapUsersFromYaml` skips only rows that still exist, soft-deleted ones included) — remove
+the entry from the file as well before purging. Invites are not tied to accounts, so deleting or
+restoring a user leaves pending invites untouched.
 
 ### Admin API
 
@@ -298,21 +360,41 @@ included — authenticates the admin API, and an owner or viewer session cookie 
 With `RELAY_ADMIN_LOCALHOST_ONLY=true` (the default) the request must come from loopback; when
 `RELAY_TRUST_PROXY=true` the client named in `X-Forwarded-For` must be loopback as well, so a reverse
 proxy running on the same machine does not widen the boundary. Every action is written to the audit
-log, whose `detail` is also capped at 256 UTF-8 bytes in the store: a client-supplied string can
-never bloat an audit row (rows are kept for the retention period).
+log by the admin service itself (the same records the panel and the CLI produce, only `actorKey`
+differs: `admin`, `relay:default:<subjectId>` or `cli`); the `detail` is also capped at 256 UTF-8
+bytes in the store, so a client-supplied string can never bloat an audit row (rows are kept for the
+retention period).
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/__liveshare/admin/users` | List users |
+| `GET` | `/__liveshare/admin/users` | List active users (`?deleted=1` — soft-deleted ones) |
 | `POST` | `/__liveshare/admin/users` | Create a user |
-| `GET` | `/__liveshare/admin/users/:id` | Read one user |
-| `PATCH` | `/__liveshare/admin/users/:id` | Update `displayName` / `disabled` |
-| `DELETE` | `/__liveshare/admin/users/:id` | Delete a user |
-| `POST` | `/__liveshare/admin/users/:id/password` | Reset the password |
+| `GET` | `/__liveshare/admin/users/:id` | Read one user (including a deleted one) |
+| `PATCH` | `/__liveshare/admin/users/:id` | Update `displayName` / `disabled` (`subjectId` is immutable) |
+| `DELETE` | `/__liveshare/admin/users/:id` | Soft-delete a user (the row, roles and password are kept) |
+| `POST` | `/__liveshare/admin/users/:id/restore` | Restore a soft-deleted user |
+| `POST` | `/__liveshare/admin/users/:id/password` | Reset (or set) the password — sessions are revoked |
 | `PUT` | `/__liveshare/admin/users/:id/roles` | Replace the role set |
+| `GET` | `/__liveshare/admin/users/:id/auth-methods` | Sign-in methods: `{password, methods}` |
+| `POST` | `/__liveshare/admin/users/:id/auth-methods` | Link a key (`{method, externalId}`; `npub` or hex), answers the canonical hex |
+| `DELETE` | `/__liveshare/admin/users/:id/auth-methods` | Unlink a key (`{method, externalId}`) |
+| `POST` | `/__liveshare/admin/invites` | Issue an invite link (`{ttlMs?}`; the URL is returned once) |
+| `GET` | `/__liveshare/admin/invites` | List invites with status and `usedBy` (no tokens) |
+| `DELETE` | `/__liveshare/admin/invites/:inviteId` | Revoke a pending invite |
 | `PUT` | `/__liveshare/admin/shares/:id/policy` | Set a share policy (`{policy}`) |
 | `GET` | `/__liveshare/admin/audit` | Recent audit events |
 | `GET` | `/__liveshare/admin/health` | Liveness probe |
+
+The panel below is a **separate contour** with its own login and its own cookie; the token API and
+the panel share the service, the guards and the audit, not the credentials.
+
+`POST /__liveshare/admin/users` accepts an optional `authMethods: [{method, externalId}]` (with
+`externalId` as `npub1…` or hex): the bindings are created in the same transaction as the account, so
+the password may be omitted and the account is activated right away. User objects in responses carry
+`hasPassword`, `authMethods` and `pendingActivation` (`true` only while the account has neither a
+password nor a linked key). `POST`/`DELETE …/auth-methods` answer `invalid-external-id` (`400`),
+`method-unavailable` (`409`), `external-id-taken` (`409`), `auth-method-not-found` (`404`) and
+`last-credential` (`409`), exactly like the panel and the CLI.
 
 ### Logging
 
@@ -330,6 +412,276 @@ The current password + scrypt path is one provider (`local-password`) behind a r
 available. Reserved ids for future providers — `oidc`, `webauthn`, `magic-link`, `mtls` — are
 registered as stubs and report `provider-unavailable` until implemented. The provider contract is
 documented in `src/auth/providers/types.ts`.
+
+Signing in with a key the user owns is a **separate contour**, not a provider: the contract above is
+one-step and needs the login up front, while a key identifies the account by itself and takes two
+steps (challenge, then signature). It lives in `src/auth/alt/*` and is enabled by
+`RELAY_AUTH_METHODS` — see “Sign in with Nostr” below.
+
+## Identifiers
+
+A login (`userId`) and its `subjectId` follow one rule:
+
+    ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$
+
+— 1 to 64 Latin letters, digits, `_`, `.` or `-`, starting with a letter or digit. `:`, `/`, `%`,
+spaces and non-ASCII are rejected on purpose: the ACL key is built as `relay:default:<subjectId>`,
+and separators inside an identifier would make it ambiguous.
+
+- `subjectId` always equals the login for new accounts (registration, CLI `user add`, JSON API); the
+  `subjectId` field in `users.yaml` stays for compatibility and for importing existing data. A
+  key-activated account is no exception: the public key does not affect `subjectId`, so linking,
+  unlinking or replacing a key never changes `relay:default:<subjectId>` and never breaks the access
+  it was granted.
+- `subjectId` is unique across the whole table — soft-deleted rows included — and is set once:
+  `PATCH` rejects `subjectId`, and the panel shows it read-only. Reusing a freed identifier would
+  silently re-bind old `relay:default:<subjectId>` ACL entries to another person; the account has to
+  be restored instead.
+- Existing values that do not match the rule (an old `user@example.com` or `Alice`) keep working and
+  are only marked `non-standard identifier` in the panel; the rule applies to new and changed values.
+- Lookups do not apply the rule: a legacy id opens by URL in the panel as well.
+
+## Admin web panel
+
+The panel lives at `/__liveshare/admin-ui/*` and is **off by default**: `RELAY_ADMIN_UI_ENABLED=true`
+turns it on; while it is `false` the whole prefix answers `404` for everyone, admins included.
+
+- **Who gets in**: an account with the `admin` role (active, not disabled or banned) and a valid
+  admin session. The panel has its own login page `/__liveshare/admin-ui/login`, its own cookie
+  `relay_admin_session` (HttpOnly, SameSite=Lax, 12 h TTL) and its own scope: a viewer or owner
+  session cookie does not open it, and an admin cookie does not open the owner/viewer protocol. The
+  `admin` role grants nothing in the JSON admin API — that one stays token-only.
+- **Sign-in**: the login form authenticates through the `local-password` provider (the same one as
+  owner/viewer login, with the same `RELAY_LOGIN_MAX_ATTEMPTS` limiter), so keep `local-password` in
+  `RELAY_AUTH_PROVIDERS`. Right credentials without the `admin` role get `403` and no cookie. When an
+  alternative method is enabled (`RELAY_AUTH_METHODS=nostr`) the login page also shows a **Sign in
+  with Nostr** button below the password form; an account without the `admin` role gets `not-allowed`
+  (`403`) and no session, exactly like a wrong password.
+- **What is there**:
+  - the user list (`/__liveshare/admin-ui/`): `Active` / `Deleted` tabs, `?q=` search over login,
+    subject id and display name, columns Login, Display name, Roles, Status, Created, and status
+    badges `pending activation`, `disabled`, `banned`, `deleted`, `non-standard identifier`,
+    `watch-only (deprecated)`;
+  - the invitations page (`/__liveshare/admin-ui/invitations`): the issue form and the invite table
+    with `pending` / `used` / `revoked` / `expired` tabs and **Revoke**;
+  - the user card (`/__liveshare/admin-ui/users/:id`): roles, display name, Disable/Enable,
+    Reset/Set password, soft Delete with a confirmation checkbox and **Restore** for a deleted
+    account, **Sign-in methods** (password `set`/`not set`, linked keys with `npub1…`, the **Link
+    key** form and **Unlink**), the "Connect your DSH" block for owners and a link to the audit log;
+  - the audit page (`/__liveshare/admin-ui/audit`): the last 100 events, filterable by `?user=<id>`.
+- **What is not there**: the panel does not create accounts. Accounts appear through an invite link
+  (the next section) or an operator path (CLI `user add`, JSON API `POST /__liveshare/admin/users`),
+  so the login, password and roles are always chosen by their owner.
+- **Guards**: the last-capability guard (`canAuthorizeHost` / `canAdmin`) applies to every panel
+  mutation exactly as it does to the CLI and the JSON API — the last working owner or admin cannot be
+  demoted, disabled, banned or deleted. Every mutation is a `POST` with a CSRF token of the admin
+  session; panel pages are served with `x-frame-options: DENY`, `no-store`, `nosniff` and
+  `no-referrer`; the actor in the audit log is the admin's own key `relay:default:<subjectId>`.
+- **Losing the role**: removing `admin` from a signed-in account takes effect on the very next
+  request — the panel answers `403`, clears the cookie and revokes the session.
+- **Startup checks**: with `RELAY_ADMIN_UI_ENABLED=true` the relay verifies on every start that the
+  panel is actually reachable. An empty user table logs a critical `admin.ui.no-users` (“at least one
+  user with the `admin` role is required; add one via `users.yaml` or `relay user add`”); a non-empty
+  table without an active account holding `canAdmin` logs `admin.ui.no-admin` (“no active user has
+  the `admin` role; the web panel is unreachable until one is granted”). A disabled, banned or
+  soft-deleted administrator does not count. With logging off (the default) both lines still go to
+  `stderr` as `relay: warn: admin.ui.no-admin: …` / `relay: error: admin.ui.no-users: …`, so the
+  problem is visible on the very first start.
+- **Sign-in methods** (the card block): the administrator links a key by `npub1…` or hex **without a
+  signature** — like a manual password reset, the owner of the key still has to sign a challenge to
+  get in, and every link and unlink is written to the audit log (`admin.user.auth.link` /
+  `admin.user.auth.unlink`). Linking to a method that is disabled in `RELAY_AUTH_METHODS` is allowed
+  and marked “method … is not enabled”. **Unlink** refuses to remove the last credential of an
+  account without a password (`last-credential`). For a deleted account the block is read-only.
+
+## Invitations and registration
+
+Accounts created by people themselves start with a one-time invite link:
+
+```sh
+dsh-liveshare-relay user invite [--ttl 30m|12h|7d]
+```
+
+— or **Create invite link** on the panel's `/__liveshare/admin-ui/invitations`, or
+`POST /__liveshare/admin/invites` with an optional `{ttlMs}`. The link is
+`${RELAY_PUBLIC_URL}/__liveshare/register?token=…`, so `RELAY_PUBLIC_URL` is required; without it no
+invite is issued and the answer is `Set RELAY_PUBLIC_URL to issue invite links`.
+
+- **Lifetime**: `RELAY_INVITE_TTL_MS` by default (7 days); the CLI `--ttl`, the panel's
+  `Valid for (days)` and the API `ttlMs` may set another value within 1 hour … 365 days. There are
+  no perpetual invites.
+- **Single-use**: the token is shown once and only its SHA-256 hash is stored. The relay can list an
+  invite's status (`pending` / `used` / `revoked` / `expired`) and `usedBy`, but cannot show the link
+  again; tokens never reach the audit log. Revoking (`Revoke` in the panel, `user invite-revoke`,
+  `DELETE /__liveshare/admin/invites/:inviteId`) works while the invite is `pending`.
+- **Not bound to an account**: an invite is a ticket to create one account. On
+  `/__liveshare/register` the recipient chooses the login, an optional display name, the roles
+  (`Viewer` is checked by default; `owner` is a separate opt-in — "Use this account to sign in to a
+  Harness host (owner)") and the password twice (at least 8 characters). `subjectId` is not asked:
+  it equals the login.
+- **Form errors** (invalid or taken login, no role selected, short or mismatched password) bring the
+  same form back with the message and the entered values (never the passwords), and the invite stays
+  `pending`.
+- **A dead link** — no token, unknown, expired, revoked or already used — always shows one neutral
+  page: `400` "This registration link is invalid or has expired" with no hint at the reason. A second
+  registration with the same token (including two parallel submissions) loses the same way: the
+  account is created in the transaction that consumes the invite.
+- **Success** issues a `relay_viewer_session` cookie and redirects to `/__liveshare/profile?welcome=1`,
+  where the new account sees the banner and, with `owner`, the DSH setup block.
+- **Activating with a key** (when an alternative method is enabled): the page shows an *or activate
+  with a key* block with **Activate with Nostr** next to the password form — the user chooses one of
+  the two. No password is set in that case; the login comes from the form (if the field is left
+  empty the relay generates `u-…` and shows it on the profile page), `displayName` defaults to the
+  login and the roles come from the same checkboxes. The invite is consumed in the same transaction
+  that creates the account and links the key.
+
+## Self-service profile
+
+`/__liveshare/profile` is available to any signed-in account (admin, owner or viewer session) and
+does not depend on `RELAY_ADMIN_UI_ENABLED`.
+
+- **Display name** — changeable: trimmed, 1–120 characters.
+- **Password** — the current password is required; after the change every session of the account is
+  revoked and the current device gets a fresh cookie in the same scope, so other devices are signed
+  out. An account without a local password sees a hint instead of the form: only an administrator can
+  set it (panel **Set password**, CLI `user reset-password`).
+- **Roles** — only `owner` and `viewer` are shown. A user grants or drops `owner` on their own: the
+  last-owner guard is deliberately not applied here, so a relay owner can step down without asking
+  anybody. Removing `owner` requires ticking the confirmation checkbox; the role set cannot be made
+  empty. `admin` and `banned` are neither shown nor changed, and the deprecated `watch-only` role is
+  listed (with a **Remove** button) only while the account still has it.
+- **Sign-in methods** — the list of what the account signs in with: `Password` (`set` / `not set`)
+  and every linked key (`Nostr`, `npub1…`, linked, last used) with an **Unlink** button, plus a **Link
+  <label>** button for every enabled method that is not linked yet. Linking proves possession of the
+  key by a signature (see “Sign in with Nostr” below), so a key cannot be attached by typing its `npub`
+  here;
+  an administrator does that in the panel. The last sign-in method of an account without a password
+  cannot be unlinked (`last-credential`: “Add a password or another key before unlinking the last
+  one.”). The block appears only when at least one method is enabled or the account already has
+  links, so a disabled method never hides something that has to be unlinked. Success flashes
+  `?linked=<method>` / `?unlinked=1`; unlinking revokes every session and issues a fresh cookie for
+  the current device, exactly like a password change.
+- **Sign out** revokes every session of the account and clears all three session cookies.
+- Changes are audited with the user's own key `relay:default:<subjectId>`: `user.profile.update`,
+  `user.password.changed`, `user.profile.roles`, `user.sessions.revoked`, `user.auth.link`,
+  `user.auth.unlink`.
+- The page shows nothing about other accounts: no user list, no shares, no invites.
+
+## Sign in with Nostr
+
+Besides login + password the relay can let a user sign in with a key they own: the browser asks a
+Nostr signer extension to sign a one-time challenge and the relay verifies the signature. The private
+key never reaches the relay — it receives only the signed event (`kind 22242`, NIP-42 shape) and
+checks it with `secp256k1.schnorr` (BIP-340).
+
+**No external Nostr relay is needed.** This relay plays the role of the Nostr relay itself: it
+issues the challenge, verifies the signature and expects its own `RELAY_PUBLIC_URL` in the `relay`
+tag of the signed event. Nothing has to be connected — no public `wss://` relay, no self-hosted Nostr
+node — and the relay makes no outbound calls for sign-in. The user only needs a browser extension
+with NIP-07 (nos2x, Alby, …): it keeps the key on their machine, answers as `window.nostr` and shows
+the relay's domain when it asks to sign (which is why `RELAY_PUBLIC_URL` must be the real external
+URL).
+
+**Enable it.** Nothing is on by default:
+
+```sh
+RELAY_AUTH_METHODS=nostr
+RELAY_PUBLIC_URL=https://relay.example.com
+```
+
+`RELAY_AUTH_METHODS` is the only switch: a method is enabled only by listing its id (currently
+`nostr`) and an unknown id stops the start. `nostr` also needs `RELAY_PUBLIC_URL` — the signed
+message carries the relay address (`relay` tag), so without it no challenge can be verified; use the
+external `https://` URL. While the method is off the sign-in endpoints answer `method-unavailable`
+(`409`) and no page shows a button.
+
+**What the user sees.** A separator `or` and a **Sign in with Nostr** button under the password form
+on `/__liveshare/owner-login`, `/__liveshare/viewer-login` and `/__liveshare/admin-ui/login` (the
+admin page still requires the `admin` role, exactly as with a password), and **Activate with Nostr**
+on `/__liveshare/register` (see “Invitations and registration”). The button needs a NIP-07 signer
+extension (nos2x, Alby, …): without `window.nostr` the hint under it says which extension to install
+and no request is made.
+
+**Linking a key.** An account may hold several keys, and a key belongs to exactly one account:
+
+- the user links it in the profile (**Link Nostr**, see “Self-service profile”) — the flow proves
+  possession of the key by a signature;
+- an administrator links it in the panel's **Sign-in methods** block, or with
+  `dsh-liveshare-relay user bind <id> <npub|hex>` — without a signature, in the audit log;
+- a new account can be created with the key: by an invite link activated with **Activate with
+  Nostr**, or by `user add --npub …`, `users.yaml` `nostrPubkey`, or JSON API
+  `POST /__liveshare/admin/users` with `authMethods`.
+
+**Unlinking.** `Unlink` (panel, profile), `user unbind` or `DELETE …/auth-methods` removes a link; the
+last sign-in method of an account without a password cannot be removed (`last-credential`) — add a
+password or another key first. Unlinking revokes the account's sessions, because a stale session
+would otherwise outlive the credential that created it. A key may be linked while the method is
+disabled in `RELAY_AUTH_METHODS`: the link sleeps until the method is enabled, and existing links of
+a disabled method stay visible so they can be unlinked.
+
+**What the relay stores and audits.** Only the public key (`user_auth_methods.external_id`, canonical
+hex, shown as `npub1…`); no private key, seed or `nsec` is ever accepted or logged. Audit events:
+`user.signin.alt` (`user=<id> method=nostr scope=<scope>`), `user.auth.link` / `user.auth.unlink`
+(by the user), `admin.user.auth.link` / `admin.user.auth.unlink` (by an administrator or the CLI).
+The challenge lives 5 minutes, is single-use and is bound to the browser by an HttpOnly
+`relay_auth_nonce` cookie; failures answer one neutral code (`proof-invalid`, or `not-linked` for
+“no such key / deleted / disabled / banned”), so the endpoint cannot be used to enumerate accounts.
+`RELAY_LOGIN_MAX_ATTEMPTS` / `RELAY_LOGIN_WINDOW_MS` apply here too: a series of bad signatures ends
+in `429`. `challenge` is anonymous and writes a row to `auth_challenges`, so it has its own per-IP
+quota — 60 requests per minute (any request counts, malformed ones included); over the quota the
+endpoint answers `429` with `retry-after`; password sign-ins and `verify` requests are not counted
+against that quota. Changing `RELAY_PUBLIC_URL` invalidates challenges issued in the previous five minutes —
+the page simply asks for a new one.
+
+**Turning the method off.** Removing `nostr` from `RELAY_AUTH_METHODS` and restarting hides the
+buttons and closes the endpoints; the links in `user_auth_methods` stay, and accounts with a password
+keep signing in as before.
+
+## Connect your DSH
+
+An account with the `owner` role can authorize a DSH host. The plugin matches the owner by the triple
+`ownerIdentityProvider` / `ownerIdentityTenant` / `ownerIdentitySubject`, and the relay always issues
+credentials as `relay` / `default` / the user's `subjectId`. The profile page and the user card in the
+panel show the ready block (with the real `subjectId`); it looks like this:
+
+```yaml
+# ~/.dsh/profiles/<profile>/cordis.patch.yml
+- insert:
+    - id: liveshare-share-host
+      name: '@deepseek-ai/dsh-experimental-liveshare'
+      config:
+        ownerIdentityProvider: relay
+        ownerIdentityTenant: default
+        ownerIdentitySubject: <subjectId>
+        allowedSubjectIds: []
+        ownerStateFile: /home/<user>/.dsh/liveshare/owner-shares.json
+```
+
+Enable the plugin in any one of the three ways:
+
+1. In DSH open **Plugins → Add plugin**, enter `@deepseek-ai/dsh-experimental-liveshare` and press
+   **Enable now**. The package ships with DSH, but no profile selects it until you enable it.
+2. Add `"@deepseek-ai/dsh-experimental-liveshare"` to `dsh.profile.bundles` in
+   `$DSH_HOME/profiles/<profile>/package.json`.
+3. Paste the `- insert:` patch above into `$DSH_HOME/profiles/<profile>/cordis.patch.yml` (the
+   profile you start with `dsh --profile <profile>`).
+
+The plugin appears under **Experimental plugins** once the profile is recomposed (at once with HMR,
+otherwise on the next `dsh` start). Then open the DSH Share dialog, enter the relay address
+(`RELAY_PUBLIC_URL`) and press **Sign in**: DSH opens `/__liveshare/owner-login`, you sign in with
+your relay login and password, and the dialog shows the confirmed identity — create a share and send
+the link to viewers.
+
+Notes:
+
+- The relay address is **not** part of the config: there is no `relayUrl` field; DSH stores the
+  address it was given in `ownerStateFile`.
+- `ownerStateFile` must be an absolute path — YAML does not expand `~` inside a value.
+- `allowedSubjectIds` stays empty: who may watch a share is decided on the relay, not in this file.
+- If a profile still has `ownerIdentityProvider: keycloak`, replace it: this relay issues credentials
+  as `relay`.
+- Owner, viewer and relay protocol versions must match; changing the relay address while signing in
+  cancels the sign-in (DSH behaviour); the display name on a share comes from the relay credential.
 
 ## How it works
 
@@ -393,6 +745,17 @@ WebSocket upgrades are forwarded (Caddy does this by default).
   watch-only decision is re-taken *after* the request body has been read — together with the viewer
   session and `canView` — so a policy flip from the CLI or the admin API, or a ban that lands while
   the body is still on the wire, is honoured before the frame is forwarded.
+- **The admin panel is a separate contour.** `RELAY_ADMIN_UI_ENABLED=false` by default (`404` for
+  everyone); access requires an active account with the `admin` role plus a valid
+  `relay_admin_session`, re-checked on every request; every mutation is a CSRF-checked `POST`; pages
+  are sent with `x-frame-options: DENY`; losing the role ends the session on the next request.
+- **Invite links are single-use and hashed.** Only the SHA-256 of the token is stored; a dead link
+  (unknown, expired, revoked or used) always gets the same neutral `400` page; tokens never reach
+  the audit log; the account is created in the transaction that consumes the invite, so parallel
+  submissions produce exactly one account.
+- **Soft deletion does not free the identity.** `subject_id` uniqueness spans deleted rows, so a
+  removed login cannot be re-registered and inherit the old ACL key; restoring is explicit. A deleted
+  account keeps its roles and password hash but holds no capabilities and cannot sign in.
 - **Bounded resources** keep a hostile viewer from growing the relay's memory or owning unlimited
   owner-side streams.
 - The relay is not a general-purpose proxy: only page assets (`index.html`, `assets/`, `plugins/`,

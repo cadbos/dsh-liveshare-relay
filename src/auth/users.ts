@@ -14,6 +14,7 @@ import {
   type ScryptOptions,
 } from "node:crypto";
 import { isUserRole, type RoleCapabilities, type UserRole } from "./roles.js";
+import { formatNostrExternalId, normalizeNostrExternalId } from "./alt/nostr.js";
 import type { StoredUser, UserStore } from "../store/index.js";
 
 // Реэкспорт для совместимости с существующими импортёрами (`UserRole`).
@@ -55,6 +56,14 @@ export interface UserRecord {
   readonly passwordHash: string;
   /** Отключённый аккаунт не имеет прав; `undefined`/`false` — активен. */
   readonly disabled?: boolean;
+  /**
+   * Публичный ключ Nostr (`npub1…` или hex, §1.4, альт-вход).
+   *
+   * Здесь значение хранится как записано в файле: нормализация и проверка формата
+   * — при импорте (`import.ts`), чтобы негодное значение пропускало одну запись,
+   * а не роняло разбор всего файла.
+   */
+  readonly nostrPubkey?: string;
 }
 
 /** Простая строка, которую можно писать в YAML без кавычек. */
@@ -128,6 +137,7 @@ function parseUsersYaml(text: string): UserRecord[] {
     passwordHash?: string;
     roles?: string[];
     disabled?: boolean;
+    nostrPubkey?: string;
   }
   let current: Draft = {};
   let inUsers = false;
@@ -151,9 +161,13 @@ function parseUsersYaml(text: string): UserRecord[] {
       roles,
       passwordHash: current.passwordHash,
     };
-    users.push(
-      current.disabled === true ? { ...record, disabled: true } : record,
-    );
+    users.push({
+      ...record,
+      ...(current.disabled === true ? { disabled: true } : {}),
+      ...(current.nostrPubkey === undefined || current.nostrPubkey === ""
+        ? {}
+        : { nostrPubkey: current.nostrPubkey }),
+    });
     current = {};
   };
 
@@ -198,6 +212,8 @@ function parseUsersYaml(text: string): UserRecord[] {
         current.passwordHash = unquoteYamlScalar(value);
       else if (key === "disabled")
         current.disabled = parseYamlBool(value, "disabled");
+      else if (key === "nostrPubkey")
+        current.nostrPubkey = unquoteYamlScalar(value);
       else throw new UsersFileError(`unknown user field: ${key}`);
       continue;
     }
@@ -263,6 +279,13 @@ export function exportUsersYaml(users: readonly UserRecord[]): string {
     lines.push(`    displayName: ${quoteYamlScalar(user.displayName)}`);
     lines.push(`    password: ${quoteYamlScalar(user.passwordHash)}`);
     if (user.disabled === true) lines.push("    disabled: true");
+    if (user.nostrPubkey !== undefined && user.nostrPubkey !== "") {
+      // Экспорт всегда пишет ключ в человекочитаемом виде `npub1…` (§1.4);
+      // нераспознанное значение (legacy-строка) остаётся как есть.
+      const canonical = normalizeNostrExternalId(user.nostrPubkey);
+      const shown = canonical === undefined ? user.nostrPubkey : formatNostrExternalId(canonical);
+      lines.push(`    nostrPubkey: ${quoteYamlScalar(shown)}`);
+    }
     lines.push("    roles:");
     for (const role of user.roles) lines.push(`      - ${role}`);
   }

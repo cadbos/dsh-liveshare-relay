@@ -8,6 +8,9 @@
  */
 
 import { AdminService } from "../admin/service.js";
+import { AltAuthRegistry, buildAltAuthMethods } from "../auth/alt/registry.js";
+import { DEFAULT_INVITE_TTL_MS } from "../admin/invites.js";
+import { SessionService } from "../auth/session.js";
 import type { Stores } from "../store/index.js";
 
 /** Записать строку в stdout. */
@@ -36,6 +39,13 @@ export async function runShareCommand(
     users: stores.users,
     shares: stores.shares,
     audit: stores.audit,
+    invites: stores.invites,
+    authMethods: stores.authMethods,
+    altRegistry: new AltAuthRegistry(buildAltAuthMethods(), []),
+    // TTL не используется: CLI только отзывает сессии, не выпускает их.
+    sessions: new SessionService(stores.sessions, 0),
+    publicUrl: process.env["RELAY_PUBLIC_URL"] ?? "",
+    inviteTtlMs: DEFAULT_INVITE_TTL_MS,
     now: () => Date.now(),
   });
 

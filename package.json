@@ -51,6 +51,8 @@
   },
   "dependencies": {
     "@deepseek-ai/dsh-experimental-liveshare-protocol": "0.2.2-rc.5",
+    "@noble/curves": "2.5.2",
+    "@scure/base": "2.5.1",
     "ws": "^8.18.3"
   },
   "devDependencies": {
