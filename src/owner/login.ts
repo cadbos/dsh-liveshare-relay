@@ -22,6 +22,9 @@ import {
 } from "../auth/session.js";
 import type { UserDirectory } from "../auth/users.js";
 import type { AuthRegistry } from "../auth/providers/registry.js";
+import type { AltAuthRegistry } from "../auth/alt/registry.js";
+import type { AltAuthMethod } from "../auth/alt/types.js";
+import { renderAltAuthBlock, renderAltAuthScript } from "../auth/alt/client.js";
 import type { RateLimiter } from "../auth/rate-limit.js";
 import { safeReturnTo } from "../auth/redirect.js";
 import {
@@ -34,6 +37,8 @@ export interface LoginDeps {
   readonly users: UserDirectory;
   readonly auth: AuthRegistry;
   readonly sessions: SessionService;
+  /** Реестр ALT-методов: кнопки «Sign in with …» на странице входа (§1.9). */
+  readonly altRegistry: AltAuthRegistry;
   readonly limiter: RateLimiter;
   readonly trustProxy: boolean;
   readonly publicUrl: string;
@@ -102,11 +107,25 @@ export function ensureOwnerRecord(
 function renderLoginPage(options: {
   error?: string;
   returnTo: string;
+  /** Включённые ALT-методы: кнопка «Sign in with …» под формой пароля (§1.9). */
+  altMethods?: readonly AltAuthMethod[];
 }): string {
   const error =
     options.error === undefined
       ? ""
       : `<p class="error">${escapeHtml(options.error)}</p>`;
+  const altMethods = options.altMethods ?? [];
+  const altBlocks = altMethods
+    .map((method) =>
+      renderAltAuthBlock({
+        method,
+        purpose: "login",
+        scope: "owner",
+        returnTo: options.returnTo,
+      }),
+    )
+    .join("\n");
+  const altScript = altMethods.length === 0 ? "" : renderAltAuthScript();
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Sign in to the relay</title>
@@ -129,7 +148,9 @@ ${error}
   <input id="password" name="password" type="password" autocomplete="current-password" required>
   <button type="submit">Sign in</button>
 </form>
+${altBlocks}
 <p class="lede"><a href="/__liveshare/profile">Profile</a></p>
+${altScript}
 </body></html>`;
 }
 
@@ -157,7 +178,8 @@ export function handleLoginPage(
     sendRedirect(res, 302, returnTo);
     return;
   }
-  sendHtml(res, 200, renderLoginPage({ returnTo }));
+  sendHtml(res, 200, renderLoginPage({
+      altMethods: deps.altRegistry.list(), returnTo }));
 }
 
 /**
@@ -179,6 +201,7 @@ export async function handleLoginSubmit(
       res,
       429,
       renderLoginPage({
+      altMethods: deps.altRegistry.list(),
         error: "Too many attempts. Try again later.",
         returnTo: "/",
       }),
@@ -193,7 +216,8 @@ export async function handleLoginSubmit(
     sendHtml(
       res,
       400,
-      renderLoginPage({ error: "The form could not be read.", returnTo: "/" }),
+      renderLoginPage({
+      altMethods: deps.altRegistry.list(), error: "The form could not be read.", returnTo: "/" }),
     );
     return;
   }
@@ -215,7 +239,8 @@ export async function handleLoginSubmit(
     sendHtml(
       res,
       401,
-      renderLoginPage({ error: "Invalid user or password.", returnTo }),
+      renderLoginPage({
+      altMethods: deps.altRegistry.list(), error: "Invalid user or password.", returnTo }),
     );
     return;
   }
@@ -225,6 +250,7 @@ export async function handleLoginSubmit(
       res,
       403,
       renderLoginPage({
+      altMethods: deps.altRegistry.list(),
         error: "This account cannot authorize a Harness host.",
         returnTo,
       }),

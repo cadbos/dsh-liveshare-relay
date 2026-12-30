@@ -26,6 +26,7 @@ import {
 import { UserDirectory, type UserRole } from "../src/auth/users.js";
 import { SessionService, COOKIE_NAMES } from "../src/auth/session.js";
 import { AuthRegistry } from "../src/auth/providers/registry.js";
+import { AltAuthRegistry, buildAltAuthMethods } from "../src/auth/alt/registry.js";
 import { RateLimiter } from "../src/auth/rate-limit.js";
 
 const secret = randomBytes(32);
@@ -572,6 +573,7 @@ describe("owner session и запись owner'а", () => {
       users: new UserDirectory(stores.users),
       auth: new AuthRegistry([]),
       sessions: new SessionService(stores.sessions, 3_600_000),
+      altRegistry: new AltAuthRegistry(buildAltAuthMethods(), []),
       limiter: new RateLimiter(10, 60_000),
       trustProxy: false,
       publicUrl: "https://relay.example",

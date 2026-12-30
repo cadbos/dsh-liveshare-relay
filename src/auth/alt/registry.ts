@@ -74,6 +74,18 @@ export class AltAuthRegistry {
   }
 
   /**
+   * Метод, известный сборке (независимо от `RELAY_AUTH_METHODS`).
+   *
+   * Нужен при привязке ключа: админ-панель, CLI и импорт `users.yaml` умеют
+   * привязать ключ и к выключенному методу — привязка «спит» до включения (§8.3).
+   * @param id - id метода.
+   * @returns метод или undefined, если сборка такого не знает.
+   */
+  knownMethod(id: string): AltAuthMethod | undefined {
+    return this.byId.get(id);
+  }
+
+  /**
    * Получить включённый метод по id.
    * @param id - id метода.
    * @returns метод; выключенный или неизвестный → undefined.

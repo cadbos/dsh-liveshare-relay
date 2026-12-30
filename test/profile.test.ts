@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { COOKIE_NAMES, type SessionScope } from "../src/auth/session.js";
+import { formatNostrExternalId } from "../src/auth/alt/nostr.js";
 import { hashPassword } from "../src/auth/users.js";
 import { createRelay, type Relay } from "../src/main.js";
 import { loadConfig } from "../src/config/index.js";
@@ -23,9 +24,10 @@ interface Running {
 
 /**
  * Запустить релей с набором пользователей из users.yaml.
+ * @param extraEnv - дополнительные переменные окружения (перекрывают дефолты).
  * @returns релей, базовый URL и временный каталог.
  */
-async function startRelay(): Promise<Running> {
+async function startRelay(extraEnv: NodeJS.ProcessEnv = {}): Promise<Running> {
   const dir = mkdtempSync(join(tmpdir(), "relay-profile-"));
   const usersFile = join(dir, "users.yaml");
   const hash = await hashPassword(PASSWORD);
@@ -56,6 +58,7 @@ async function startRelay(): Promise<Running> {
     RELAY_HOST: "127.0.0.1",
     RELAY_PUBLIC_URL: "https://relay.example.test",
   };
+  Object.assign(env, extraEnv);
   const relay = createRelay(loadConfig(env));
   const { port } = await relay.listen();
   return { relay, baseUrl: `http://127.0.0.1:${String(port)}`, dir };
@@ -775,3 +778,158 @@ describe("профиль: блок Connect your DSH", () => {
     expect(body).toContain("https://relay.example.test");
   });
 });
+
+describe("профиль: способы входа (альт-вход)", () => {
+  const KEY = "ab".repeat(32);
+
+  /** Отправить форму отвязки ключа. */
+  async function postUnlink(
+    baseUrl: string,
+    cookie: string,
+    fields: Readonly<Record<string, string>>,
+  ): Promise<Response> {
+    return fetch(`${baseUrl}/__liveshare/profile/auth-methods/unlink`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie,
+      },
+      body: new URLSearchParams(fields).toString(),
+      redirect: "manual",
+    });
+  }
+
+  it("блок Sign-in methods и кнопка Link появляются при включённом методе", async () => {
+    const running = await startRelay({ RELAY_AUTH_METHODS: "nostr" });
+    try {
+      const session = sessionFor(running.relay, "viewer1");
+      const html = await (
+        await fetch(`${running.baseUrl}/__liveshare/profile`, {
+          headers: { cookie: session.cookie },
+        })
+      ).text();
+      expect(html).toContain("Sign-in methods");
+      expect(html).toContain("Link Nostr");
+      expect(html).toContain('data-purpose="link"');
+      expect(html).toContain(`data-csrf="${session.csrf}"`);
+      // Пароль показан строкой таблицы способов входа.
+      expect(html).toContain("Password");
+    } finally {
+      await running.relay.close();
+      rmSync(running.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("без включённых методов и без привязок блока нет", async () => {
+    const running = await startRelay();
+    try {
+      const session = sessionFor(running.relay, "viewer1");
+      const html = await (
+        await fetch(`${running.baseUrl}/__liveshare/profile`, {
+          headers: { cookie: session.cookie },
+        })
+      ).text();
+      expect(html).not.toContain("Sign-in methods");
+      expect(html).not.toContain("Link Nostr");
+    } finally {
+      await running.relay.close();
+      rmSync(running.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("выключенный метод не прячет привязку: Unlink есть, кнопки Link нет", async () => {
+    const running = await startRelay();
+    try {
+      running.relay.stores.authMethods.link("viewer1", "nostr", KEY, Date.now());
+      const session = sessionFor(running.relay, "viewer1");
+      const html = await (
+        await fetch(`${running.baseUrl}/__liveshare/profile`, {
+          headers: { cookie: session.cookie },
+        })
+      ).text();
+      expect(html).toContain("Sign-in methods");
+      expect(html).toContain(formatNostrExternalId(KEY));
+      expect(html).toContain("Unlink");
+      expect(html).not.toContain("Link Nostr");
+    } finally {
+      await running.relay.close();
+      rmSync(running.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Unlink: 303, новая cookie в той же области, старая мертва, аудит", async () => {
+    const running = await startRelay();
+    try {
+      running.relay.stores.authMethods.link("viewer1", "nostr", KEY, Date.now());
+      const session = sessionFor(running.relay, "viewer1");
+      const res = await postUnlink(running.baseUrl, session.cookie, {
+        csrf: session.csrf,
+        method: "nostr",
+        externalId: KEY,
+      });
+      expect(res.status).toBe(303);
+      expect(res.headers.get("location")).toBe("/__liveshare/profile?unlinked=1");
+      expect(
+        running.relay.stores.authMethods.findUserIdByExternalId("nostr", KEY),
+      ).toBeUndefined();
+      const freshCookie = (res.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+      expect(freshCookie.startsWith("relay_viewer_session=")).toBe(true);
+
+      // Старая cookie погашена вместе со всеми сессиями пользователя.
+      const stale = await fetch(`${running.baseUrl}/__liveshare/profile`, {
+        headers: { cookie: session.cookie },
+        redirect: "manual",
+      });
+      expect(stale.status).toBe(303);
+      // Новая работает и показывает флеш.
+      const page = await fetch(`${running.baseUrl}/__liveshare/profile?unlinked=1`, {
+        headers: { cookie: freshCookie },
+      });
+      expect(page.status).toBe(200);
+      expect(await page.text()).toContain(
+        "Key unlinked. Other devices were signed out.",
+      );
+      const audit = recentAudit(running.relay).find(
+        (event) => event["event"] === "user.auth.unlink",
+      );
+      expect(audit?.["detail"]).toBe(
+        `user=viewer1 method=nostr key=${formatNostrExternalId(KEY)}`,
+      );
+    } finally {
+      await running.relay.close();
+      rmSync(running.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("последний способ входа снять нельзя: 409 и сообщение на странице", async () => {
+    const running = await startRelay();
+    try {
+      running.relay.stores.users.create({
+        userId: "keyonly",
+        subjectId: "keyonly",
+        displayName: "Key Only",
+        passwordHash: undefined,
+        roles: ["viewer"],
+        now: Date.now(),
+      });
+      running.relay.stores.authMethods.link("keyonly", "nostr", KEY, Date.now());
+      const session = sessionFor(running.relay, "keyonly");
+      const res = await postUnlink(running.baseUrl, session.cookie, {
+        csrf: session.csrf,
+        method: "nostr",
+        externalId: KEY,
+      });
+      expect(res.status).toBe(409);
+      expect(await res.text()).toContain(
+        "Add a password or another key before unlinking the last one.",
+      );
+      expect(
+        running.relay.stores.authMethods.findUserIdByExternalId("nostr", KEY),
+      ).toBe("keyonly");
+    } finally {
+      await running.relay.close();
+      rmSync(running.dir, { recursive: true, force: true });
+    }
+  });
+});
+

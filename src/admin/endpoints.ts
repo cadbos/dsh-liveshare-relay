@@ -20,6 +20,8 @@ import {
   ADMIN_API_ACTOR,
   type AdminErrorCode,
   type AdminService,
+  type AuthMethodInput,
+  type AuthMethodView,
   type CreateUserRequest,
 } from "./service.js";
 import {
@@ -42,8 +44,17 @@ export interface AdminDeps {
 
 const PREFIX = "/__liveshare/admin";
 
+/** Способы входа аккаунта для представления пользователя (§7.4). */
+interface UserCredentialsView {
+  readonly password: boolean;
+  readonly methods: readonly AuthMethodView[];
+}
+
 /** Публичное представление пользователя (без хеша пароля). */
-function toUserView(user: StoredUser): Record<string, unknown> {
+function toUserView(
+  user: StoredUser,
+  credentials: UserCredentialsView,
+): Record<string, unknown> {
   return {
     userId: user.userId,
     subjectId: user.subjectId,
@@ -54,10 +65,24 @@ function toUserView(user: StoredUser): Record<string, unknown> {
     createdAt: user.createdAt,
     updatedAt: user.updatedAt,
     ...(user.deletedAt === undefined ? {} : { deletedAt: user.deletedAt }),
-    // Аккаунт «ожидает активации», пока у него нет ни пароля, ни привязанного
-    // внешнего ключа: сейчас единственный способ входа — пароль.
-    pendingActivation: user.passwordHash === undefined,
+    hasPassword: credentials.password,
+    authMethods: credentials.methods.map((method) => ({
+      method: method.method,
+      externalId: method.externalId,
+    })),
+    // «Ожидает активации», пока нет ни пароля, ни привязанного внешнего ключа
+    // (`hasCredential`, §1.7): аккаунт только с ключом уже активирован.
+    pendingActivation: !credentials.password && credentials.methods.length === 0,
   };
+}
+
+/** Представление пользователя вместе с его способами входа (§7.4). */
+function userView(deps: AdminDeps, user: StoredUser): Record<string, unknown> {
+  const methods = deps.service.getAuthMethods(user.userId);
+  const credentials: UserCredentialsView = methods.ok
+    ? { password: methods.value.password, methods: methods.value.methods }
+    : { password: user.passwordHash !== undefined, methods: [] };
+  return toUserView(user, credentials);
 }
 
 /** Гарантия полноты покрытия: новый код ошибки не скомпилируется без статуса. */
@@ -71,12 +96,15 @@ export function statusForAdminError(code: AdminErrorCode): number {
     case "user-not-found":
     case "share-not-found":
     case "invite-not-found":
+    case "auth-method-not-found":
       return 404;
     case "user-exists":
     case "subject-exists":
     case "last-owner":
     case "last-admin":
+    case "last-credential":
     case "external-id-taken":
+    case "method-unavailable":
     case "public-url-not-configured":
       return 409;
     case "invalid-user-id":
@@ -85,6 +113,7 @@ export function statusForAdminError(code: AdminErrorCode): number {
     case "invalid-password":
     case "invalid-role":
     case "invalid-policy":
+    case "invalid-external-id":
     case "invite-invalid":
       return 400;
     default:
@@ -136,7 +165,7 @@ function listUsers(
   const users = deleted
     ? deps.service.listDeletedUsers()
     : deps.service.listUsers();
-  sendJson(res, 200, { users: users.map(toUserView) });
+  sendJson(res, 200, { users: users.map((user) => userView(deps, user)) });
 }
 
 /** `GET /__liveshare/admin/users/:id`. */
@@ -146,7 +175,7 @@ function getUser(res: ServerResponse, deps: AdminDeps, userId: string): void {
     sendJson(res, statusForAdminError(outcome.error), { error: outcome.error });
     return;
   }
-  sendJson(res, 200, { user: toUserView(outcome.value) });
+  sendJson(res, 200, { user: userView(deps, outcome.value) });
 }
 
 /** `POST /__liveshare/admin/users`. */
@@ -161,6 +190,32 @@ async function createUser(
     return;
   }
   const body = parsed.body;
+  const authMethods: AuthMethodInput[] = [];
+  const rawMethods = body["authMethods"];
+  if (rawMethods !== undefined) {
+    if (!Array.isArray(rawMethods)) {
+      sendJson(res, 400, { error: "invalid-request" });
+      return;
+    }
+    for (const item of rawMethods as unknown[]) {
+      const record =
+        typeof item === "object" && item !== null
+          ? (item as Record<string, unknown>)
+          : undefined;
+      if (
+        record === undefined ||
+        typeof record["method"] !== "string" ||
+        typeof record["externalId"] !== "string"
+      ) {
+        sendJson(res, 400, { error: "invalid-request" });
+        return;
+      }
+      authMethods.push({
+        method: record["method"],
+        externalId: record["externalId"],
+      });
+    }
+  }
   const request: CreateUserRequest = {
     userId: typeof body["userId"] === "string" ? body["userId"] : "",
     roles: stringArray(body["roles"]),
@@ -173,13 +228,14 @@ async function createUser(
     ...(typeof body["password"] === "string"
       ? { password: body["password"] }
       : {}),
+    ...(authMethods.length === 0 ? {} : { authMethods }),
   };
   const outcome = await deps.service.createUser(request, ADMIN_API_ACTOR);
   if (!outcome.ok) {
     sendJson(res, statusForAdminError(outcome.error), { error: outcome.error });
     return;
   }
-  sendJson(res, 201, { user: toUserView(outcome.value) });
+  sendJson(res, 201, { user: userView(deps, outcome.value) });
 }
 
 /** `PATCH /__liveshare/admin/users/:id`. */
@@ -210,7 +266,7 @@ async function updateUser(
     sendJson(res, statusForAdminError(outcome.error), { error: outcome.error });
     return;
   }
-  sendJson(res, 200, { user: toUserView(outcome.value) });
+  sendJson(res, 200, { user: userView(deps, outcome.value) });
 }
 
 /** `DELETE /__liveshare/admin/users/:id` (мягкое удаление). */
@@ -238,7 +294,7 @@ function restoreUser(
     sendJson(res, statusForAdminError(outcome.error), { error: outcome.error });
     return;
   }
-  sendJson(res, 200, { user: toUserView(outcome.value) });
+  sendJson(res, 200, { user: userView(deps, outcome.value) });
 }
 
 /** `POST /__liveshare/admin/users/:id/password`. */
@@ -288,7 +344,7 @@ async function setRoles(
     sendJson(res, statusForAdminError(outcome.error), { error: outcome.error });
     return;
   }
-  sendJson(res, 200, { user: toUserView(outcome.value) });
+  sendJson(res, 200, { user: userView(deps, outcome.value) });
 }
 
 /** `POST /__liveshare/admin/invites` (выпуск ссылки). */
@@ -374,6 +430,80 @@ async function setSharePolicy(
     shareId: outcome.value.shareId,
     policy: outcome.value.policy,
   });
+}
+
+/** `GET /__liveshare/admin/users/:id/auth-methods` (§7.4). */
+function listAuthMethods(
+  res: ServerResponse,
+  deps: AdminDeps,
+  userId: string,
+): void {
+  const outcome = deps.service.getAuthMethods(userId);
+  if (!outcome.ok) {
+    sendJson(res, statusForAdminError(outcome.error), { error: outcome.error });
+    return;
+  }
+  sendJson(res, 200, {
+    password: outcome.value.password,
+    methods: outcome.value.methods,
+  });
+}
+
+/** Прочитать `{ method, externalId }` из тела запроса. */
+async function readAuthMethodBody(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: AdminDeps,
+): Promise<AuthMethodInput | undefined> {
+  const parsed = await readJsonObject(req, deps);
+  if (!parsed.ok) {
+    sendJson(res, parsed.status, { error: "invalid-request" });
+    return undefined;
+  }
+  const method = parsed.body["method"];
+  const externalId = parsed.body["externalId"];
+  if (typeof method !== "string" || typeof externalId !== "string") {
+    sendJson(res, 400, { error: "invalid-request" });
+    return undefined;
+  }
+  return { method, externalId };
+}
+
+/** `POST /__liveshare/admin/users/:id/auth-methods`: привязка ключа (§7.4, §7.6). */
+async function linkAuthMethod(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: AdminDeps,
+  userId: string,
+): Promise<void> {
+  const input = await readAuthMethodBody(req, res, deps);
+  if (input === undefined) return;
+  const outcome = deps.service.linkAltIdentity(userId, input, ADMIN_API_ACTOR);
+  if (!outcome.ok) {
+    sendJson(res, statusForAdminError(outcome.error), { error: outcome.error });
+    return;
+  }
+  sendJson(res, 201, {
+    method: outcome.value.method,
+    externalId: outcome.value.externalId,
+  });
+}
+
+/** `DELETE /__liveshare/admin/users/:id/auth-methods`: отвязка ключа (§7.4, §7.6). */
+async function unlinkAuthMethod(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: AdminDeps,
+  userId: string,
+): Promise<void> {
+  const input = await readAuthMethodBody(req, res, deps);
+  if (input === undefined) return;
+  const outcome = deps.service.unlinkAltIdentity(userId, input, ADMIN_API_ACTOR);
+  if (!outcome.ok) {
+    sendJson(res, statusForAdminError(outcome.error), { error: outcome.error });
+    return;
+  }
+  sendJson(res, 200, { unlinked: true });
 }
 
 /**
@@ -484,6 +614,20 @@ export async function routeAdmin(
     if (action === "restore" && method === "POST") {
       restoreUser(res, deps, userId);
       return true;
+    }
+    if (action === "auth-methods") {
+      if (method === "GET") {
+        listAuthMethods(res, deps, userId);
+        return true;
+      }
+      if (method === "POST") {
+        await linkAuthMethod(req, res, deps, userId);
+        return true;
+      }
+      if (method === "DELETE") {
+        await unlinkAuthMethod(req, res, deps, userId);
+        return true;
+      }
     }
     return methodNotAllowed(res);
   }

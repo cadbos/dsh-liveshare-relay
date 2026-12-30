@@ -18,6 +18,8 @@ import {
   type InviteView,
 } from "../admin/service.js";
 import { importUsersFromRecords, type ImportLogger } from "../auth/import.js";
+import { AltAuthRegistry, buildAltAuthMethods } from "../auth/alt/registry.js";
+import { NOSTR_METHOD_ID } from "../auth/alt/nostr.js";
 import { DEPRECATED_ROLES, type UserRole } from "../auth/roles.js";
 import { SessionService } from "../auth/session.js";
 import {
@@ -140,6 +142,24 @@ function formatUser(user: StoredUser, deleted = false): string {
 }
 
 /**
+ * Показать внешний ключ в человекочитаемом виде (`npub1…` для `nostr`, §8.3).
+ * @param registry - реестр ALT-методов (подписи и форматирование).
+ * @param method - id метода.
+ * @param externalId - канонический внешний ключ.
+ * @returns строка для stdout.
+ */
+function formatKey(
+  registry: AltAuthRegistry,
+  method: string,
+  externalId: string,
+): string {
+  const methodObject = registry.knownMethod(method);
+  return methodObject === undefined
+    ? externalId
+    : methodObject.formatExternalId(externalId);
+}
+
+/**
  * Строка таблицы приглашений: id, создано, истекает, статус, `usedBy`.
  * @param invite - приглашение из `AdminService.listInvites`.
  * @returns строка для stdout.
@@ -178,6 +198,14 @@ function exportUsers(stores: Stores, path: string): number {
       passwordHash: user.passwordHash,
       roles: [...user.roles],
       disabled: user.disabled,
+      // Публичный ключ Nostr выгружается как `npub1…` (§1.4): приватных ключей
+      // релей не хранит.
+      ...(() => {
+        const binding = stores.authMethods
+          .listByUser(user.userId)
+          .find((item) => item.method === NOSTR_METHOD_ID);
+        return binding === undefined ? {} : { nostrPubkey: binding.externalId };
+      })(),
     });
   }
   writeFileSync(path, exportUsersYaml(records), "utf8");
@@ -208,12 +236,16 @@ export async function runUserCommand(
 ): Promise<number> {
   const parsed = parseArgs(args);
   const inviteTtlMs = inviteTtlFromEnv();
+  const altRegistry = new AltAuthRegistry(buildAltAuthMethods(), []);
   const service = new AdminService({
     users: stores.users,
     shares: stores.shares,
     audit: stores.audit,
     invites: stores.invites,
     authMethods: stores.authMethods,
+    // CLI привязывает ключи к любому известному сборке методу (выключенный
+    // «спит» до включения, §8.3), поэтому список включённых пуст.
+    altRegistry,
     // TTL не используется: CLI только отзывает сессии, не выпускает их.
     sessions: new SessionService(stores.sessions, 0),
     publicUrl: process.env["RELAY_PUBLIC_URL"] ?? "",
@@ -232,11 +264,15 @@ export async function runUserCommand(
         return 2;
       }
       const passwordFlag = firstFlag(parsed, "password");
-      const noPassword = firstFlag(parsed, "no-password") !== undefined;
-      if (noPassword && passwordFlag !== undefined) {
+      const noPasswordFlag = firstFlag(parsed, "no-password") !== undefined;
+      if (noPasswordFlag && passwordFlag !== undefined) {
         fail("error: --password and --no-password are mutually exclusive");
         return 2;
       }
+      // `--npub` без `--password` — аккаунт активируется ключом (§7.6): пароль
+      // можно не задавать. Оба способа вместе тоже допустимы.
+      const npubFlag = firstFlag(parsed, "npub");
+      const noPassword = noPasswordFlag || (npubFlag !== undefined && passwordFlag === undefined);
       const generated = !noPassword && passwordFlag === undefined;
       const password = noPassword ? undefined : (passwordFlag ?? randomToken(16));
       if (password !== undefined && password.length < MIN_PASSWORD_LENGTH) {
@@ -254,6 +290,9 @@ export async function runUserCommand(
           roles: [...roles],
           ...(password === undefined ? {} : { password }),
           ...(displayName === undefined ? {} : { displayName }),
+          ...(npubFlag === undefined
+            ? {}
+            : { authMethods: [{ method: NOSTR_METHOD_ID, externalId: npubFlag }] }),
         },
         CLI_ACTOR,
       );
@@ -265,7 +304,10 @@ export async function runUserCommand(
       if (generated && password !== undefined) {
         out(`generated password: ${password}`);
       }
-      if (noPassword) {
+      if (npubFlag !== undefined) {
+        out(`linked ${outcome.value.userId} ${NOSTR_METHOD_ID} ${npubFlag}`);
+      }
+      if (noPassword && npubFlag === undefined) {
         out(
           "no password set: the account waits for activation (assign one with `user reset-password`)",
         );
@@ -472,6 +514,7 @@ export async function runUserCommand(
           records,
           now,
           cliImportLogger,
+          stores.authMethods,
         );
         out(`imported ${String(added)}, skipped ${String(skipped)}`);
       } catch (error) {
@@ -491,9 +534,77 @@ export async function runUserCommand(
       out(`exported ${String(count)} user(s) to ${path}`);
       return 0;
     }
+    case "bind": {
+      const userId = parsed.positional[0];
+      const key = parsed.positional[1];
+      if (userId === undefined || key === undefined) {
+        fail("usage: user bind <id> <npub|hex> [--method nostr]");
+        return 2;
+      }
+      const method = firstFlag(parsed, "method") ?? NOSTR_METHOD_ID;
+      const outcome = service.linkAltIdentity(
+        userId,
+        { method, externalId: key },
+        CLI_ACTOR,
+      );
+      if (!outcome.ok) {
+        failOutcome(outcome.error);
+        return 1;
+      }
+      out(
+        `linked ${outcome.value.userId} ${outcome.value.method} ${formatKey(altRegistry, outcome.value.method, outcome.value.externalId)}`,
+      );
+      return 0;
+    }
+    case "unbind": {
+      const userId = parsed.positional[0];
+      const key = parsed.positional[1];
+      if (userId === undefined || key === undefined) {
+        fail("usage: user unbind <id> <npub|hex> [--method nostr]");
+        return 2;
+      }
+      const method = firstFlag(parsed, "method") ?? NOSTR_METHOD_ID;
+      const outcome = service.unlinkAltIdentity(
+        userId,
+        { method, externalId: key },
+        CLI_ACTOR,
+      );
+      if (!outcome.ok) {
+        failOutcome(outcome.error);
+        return 1;
+      }
+      out(
+        `unlinked ${outcome.value.userId} ${outcome.value.method} ${formatKey(altRegistry, outcome.value.method, outcome.value.externalId)}`,
+      );
+      return 0;
+    }
+    case "methods": {
+      const userId = parsed.positional[0];
+      if (userId === undefined) {
+        fail("usage: user methods <id>");
+        return 2;
+      }
+      const outcome = service.getAuthMethods(userId);
+      if (!outcome.ok) {
+        failOutcome(outcome.error);
+        return 1;
+      }
+      out(`password: ${outcome.value.password ? "set" : "not set"}`);
+      for (const binding of outcome.value.methods) {
+        out(
+          [
+            binding.method,
+            formatKey(altRegistry, binding.method, binding.externalId),
+            toIsoString(binding.createdAt),
+            binding.lastUsedAt === undefined ? "-" : toIsoString(binding.lastUsedAt),
+          ].join("\t"),
+        );
+      }
+      return 0;
+    }
     default:
       fail(
-        "usage: user add|remove|restore|purge|list|reset-password|set-role|disable|enable|invite|invites|invite-revoke|import|export",
+        "usage: user add|remove|restore|purge|list|reset-password|set-role|disable|enable|invite|invites|invite-revoke|import|export|bind|unbind|methods",
       );
       return 2;
   }

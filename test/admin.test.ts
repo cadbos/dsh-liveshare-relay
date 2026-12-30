@@ -17,6 +17,8 @@ import {
   parseDuration,
 } from "../src/admin/invites.js";
 import { SessionService } from "../src/auth/session.js";
+import { AltAuthRegistry, buildAltAuthMethods } from "../src/auth/alt/registry.js";
+import { formatNostrExternalId } from "../src/auth/alt/nostr.js";
 import {
   extractAdminToken,
   verifyAdminToken,
@@ -43,6 +45,7 @@ describe("AdminService", () => {
       shares: stores.shares,
       audit: stores.audit,
       authMethods: stores.authMethods,
+      altRegistry: new AltAuthRegistry(buildAltAuthMethods(), []),
       invites: stores.invites,
       sessions,
       publicUrl: "https://relay.example.test",
@@ -579,6 +582,7 @@ describe("AdminService.setSharePolicy", () => {
       shares: stores.shares,
       audit: stores.audit,
       authMethods: stores.authMethods,
+      altRegistry: new AltAuthRegistry(buildAltAuthMethods(), []),
       invites: stores.invites,
       sessions: new SessionService(stores.sessions, 3_600_000),
       publicUrl: "https://relay.example.test",
@@ -655,6 +659,7 @@ function createAdminFixture(
     audit: stores.audit,
     invites: stores.invites,
     authMethods: stores.authMethods,
+    altRegistry: new AltAuthRegistry(buildAltAuthMethods(), []),
     sessions,
     publicUrl: "https://relay.example.test",
     inviteTtlMs: DEFAULT_INVITE_TTL_MS,
@@ -1598,3 +1603,200 @@ describe("admin HTTP API: приглашения, deleted и restore", () => {
     expect(await second.json()).toEqual({ error: "subject-exists" });
   });
 });
+
+describe("AdminService: привязка ключей (альт-вход)", () => {
+  let fx: AdminFixture;
+  const KEY_A = "ab".repeat(32);
+  const KEY_B = "cd".repeat(32);
+
+  beforeEach(() => {
+    fx = createAdminFixture();
+    fx.stores.users.create({
+      userId: "alice",
+      subjectId: "alice",
+      displayName: "Alice",
+      passwordHash: "scrypt$salt$hash",
+      roles: ["viewer"],
+      now: 1_000,
+    });
+  });
+
+  afterEach(() => {
+    fx.stores.db.close();
+  });
+
+  it("привязывает hex и npub, нормализует и пишет аудит", () => {
+    const npub = formatNostrExternalId(KEY_A);
+    const outcome = fx.service.linkAltIdentity(
+      "alice",
+      { method: "nostr", externalId: npub },
+      "cli",
+    );
+    expect(outcome).toEqual({
+      ok: true,
+      value: { userId: "alice", method: "nostr", externalId: KEY_A, created: true },
+    });
+    expect(fx.stores.authMethods.findUserIdByExternalId("nostr", KEY_A)).toBe("alice");
+    const audit = fx.stores.audit
+      .listRecent(10)
+      .find((event) => event["event"] === "admin.user.auth.link");
+    expect(audit?.["detail"]).toBe(`user=alice method=nostr key=${npub}`);
+    expect(audit?.["actor_key"]).toBe("cli");
+    // Повторная привязка идемпотентна и не создаёт вторую строку.
+    const again = fx.service.linkAltIdentity(
+      "alice",
+      { method: "nostr", externalId: KEY_A },
+      "cli",
+    );
+    expect(again.ok).toBe(true);
+    if (again.ok) expect(again.value.created).toBe(false);
+    expect(fx.stores.authMethods.countByUser("alice")).toBe(1);
+  });
+
+  it("отвергает негодный ключ, неизвестный метод и занятый ключ", async () => {
+    expect(
+      fx.service.linkAltIdentity("alice", { method: "nostr", externalId: "not-a-key" }, "cli"),
+    ).toEqual({ ok: false, error: "invalid-external-id" });
+    expect(
+      fx.service.linkAltIdentity("alice", { method: "webauthn", externalId: KEY_A }, "cli"),
+    ).toEqual({ ok: false, error: "method-unavailable" });
+    expect(
+      fx.service.linkAltIdentity("missing", { method: "nostr", externalId: KEY_A }, "cli"),
+    ).toEqual({ ok: false, error: "user-not-found" });
+
+    await fx.service.createUser({ userId: "bob", roles: ["viewer"] }, "cli");
+    expect(
+      fx.service.linkAltIdentity("alice", { method: "nostr", externalId: KEY_A }, "cli").ok,
+    ).toBe(true);
+    expect(
+      fx.service.linkAltIdentity("bob", { method: "nostr", externalId: KEY_A }, "cli"),
+    ).toEqual({ ok: false, error: "external-id-taken" });
+  });
+
+  it("привязка к выключенному методу разрешена (пустой RELAY_AUTH_METHODS)", () => {
+    // Фикстура собирает реестр без включённых методов — привязка «спит» (§8.3).
+    const outcome = fx.service.linkAltIdentity(
+      "alice",
+      { method: "nostr", externalId: KEY_A },
+      "cli",
+    );
+    expect(outcome.ok).toBe(true);
+    // А метод, неизвестный сборке, по-прежнему отвергается.
+    expect(
+      fx.service.linkAltIdentity("alice", { method: "nope", externalId: KEY_A }, "cli"),
+    ).toEqual({ ok: false, error: "method-unavailable" });
+  });
+
+
+  it("отвязка удаляет привязку, отзывает сессии и пишет аудит", () => {
+    fx.service.linkAltIdentity("alice", { method: "nostr", externalId: KEY_A }, "cli");
+    const issued = fx.sessions.issue("alice", "viewer", 1_000);
+    const outcome = fx.service.unlinkAltIdentity(
+      "alice",
+      { method: "nostr", externalId: KEY_A },
+      "cli",
+    );
+    expect(outcome).toEqual({
+      ok: true,
+      value: { userId: "alice", method: "nostr", externalId: KEY_A },
+    });
+    expect(fx.stores.authMethods.findUserIdByExternalId("nostr", KEY_A)).toBeUndefined();
+    // Отвязанный ключ не должен продолжать жить в ранее выданной сессии.
+    expect(fx.sessions.verify(issued.token, "viewer", 1_000)).toBeUndefined();
+    const audit = fx.stores.audit
+      .listRecent(10)
+      .find((event) => event["event"] === "admin.user.auth.unlink");
+    expect(audit?.["detail"]).toBe(
+      `user=alice method=nostr key=${formatNostrExternalId(KEY_A)}`,
+    );
+  });
+
+  it("отвязка: auth-method-not-found и last-credential", () => {
+    fx.stores.users.create({
+      userId: "keyonly",
+      subjectId: "keyonly",
+      displayName: "Key Only",
+      passwordHash: undefined,
+      roles: ["viewer"],
+      now: 1_000,
+    });
+    fx.service.linkAltIdentity("keyonly", { method: "nostr", externalId: KEY_A }, "cli");
+    expect(
+      fx.service.unlinkAltIdentity("keyonly", { method: "nostr", externalId: KEY_B }, "cli"),
+    ).toEqual({ ok: false, error: "auth-method-not-found" });
+    // Пароля нет и это последняя привязка — снять нельзя.
+    expect(
+      fx.service.unlinkAltIdentity("keyonly", { method: "nostr", externalId: KEY_A }, "cli"),
+    ).toEqual({ ok: false, error: "last-credential" });
+    expect(fx.stores.authMethods.countByUser("keyonly")).toBe(1);
+
+    // У alice есть пароль — её единственный ключ снимается (ключ KEY_B свободен).
+    fx.service.linkAltIdentity("alice", { method: "nostr", externalId: KEY_B }, "cli");
+    expect(
+      fx.service.unlinkAltIdentity("alice", { method: "nostr", externalId: KEY_B }, "cli").ok,
+    ).toBe(true);
+  });
+
+  it("два ключа без пароля: последний снять нельзя", () => {
+    fx.stores.users.create({
+      userId: "keyonly",
+      subjectId: "keyonly",
+      displayName: "Key Only",
+      passwordHash: undefined,
+      roles: ["viewer"],
+      now: 1_000,
+    });
+    fx.service.linkAltIdentity("keyonly", { method: "nostr", externalId: KEY_A }, "cli");
+    fx.service.linkAltIdentity("keyonly", { method: "nostr", externalId: KEY_B }, "cli");
+    expect(
+      fx.service.unlinkAltIdentity("keyonly", { method: "nostr", externalId: KEY_A }, "cli").ok,
+    ).toBe(true);
+    expect(
+      fx.service.unlinkAltIdentity("keyonly", { method: "nostr", externalId: KEY_B }, "cli"),
+    ).toEqual({ ok: false, error: "last-credential" });
+    expect(fx.stores.authMethods.countByUser("keyonly")).toBe(1);
+  });
+
+  it("createUser с authMethods создаёт аккаунт сразу активированным", async () => {
+    const outcome = await fx.service.createUser(
+      {
+        userId: "keyonly",
+        roles: ["viewer"],
+        authMethods: [{ method: "nostr", externalId: formatNostrExternalId(KEY_B) }],
+      },
+      "cli",
+    );
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.passwordHash).toBeUndefined();
+    expect(fx.stores.users.hasCredential("keyonly")).toBe(true);
+    expect(fx.stores.authMethods.findUserIdByExternalId("nostr", KEY_B)).toBe("keyonly");
+
+    // Ошибки ключей не оставляют пользователя без привязки.
+    expect(
+      await fx.service.createUser({
+        userId: "x1",
+        roles: ["viewer"],
+        authMethods: [{ method: "nostr", externalId: "zz" }],
+      }),
+    ).toEqual({ ok: false, error: "invalid-external-id" });
+    expect(
+      await fx.service.createUser({
+        userId: "x2",
+        roles: ["viewer"],
+        authMethods: [{ method: "nope", externalId: KEY_A }],
+      }),
+    ).toEqual({ ok: false, error: "method-unavailable" });
+    expect(
+      await fx.service.createUser({
+        userId: "x3",
+        roles: ["viewer"],
+        authMethods: [{ method: "nostr", externalId: KEY_B }],
+      }),
+    ).toEqual({ ok: false, error: "external-id-taken" });
+    for (const id of ["x1", "x2", "x3"]) {
+      expect(fx.stores.users.find(id)).toBeUndefined();
+    }
+  });
+});
+

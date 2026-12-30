@@ -15,6 +15,7 @@ import {
   sendRedirect,
   sendText,
 } from "../../http/index.js";
+import type { AltAuthMethod } from "../../auth/alt/types.js";
 import { isUserRole, type UserRole } from "../../auth/roles.js";
 import type { SessionRecord, StoredUser } from "../../store/index.js";
 import { statusForAdminError } from "../endpoints.js";
@@ -294,7 +295,22 @@ function handleUsersPage(
             user.subjectId.toLowerCase().includes(needle) ||
             user.displayName.toLowerCase().includes(needle),
         );
-  sendAdminHtml(res, 200, renderUsersPage({ users, tab, query, csrf }));
+  sendAdminHtml(
+    res,
+    200,
+    renderUsersPage({
+      users,
+      tab,
+      query,
+      csrf,
+      // Способы входа нужны для бейджей `pending activation` и методов (§7.2).
+      credentialsOf: (userId) => {
+        const methods = deps.service.getAuthMethods(userId);
+        if (!methods.ok) return { password: false, methods: [] };
+        return { password: methods.value.password, methods: methods.value.methods };
+      },
+    }),
+  );
 }
 
 /**
@@ -492,6 +508,13 @@ function sendCardFor(
     sendNotFound(res, errorMessage(outcome.error));
     return;
   }
+  const credentials = deps.service.getAuthMethods(userId);
+  // `altMethods` — все известные сборке (подписи и `npub1…` даже у выключенного
+  // метода), `enabledAltMethods` — только включённые (из них форма Link key).
+  const altMethods = deps.altRegistry
+    .knownIds()
+    .map((id) => deps.altRegistry.knownMethod(id))
+    .filter((method): method is AltAuthMethod => method !== undefined);
   sendAdminHtml(
     res,
     extra.status ?? 200,
@@ -499,6 +522,11 @@ function sendCardFor(
       user: outcome.value,
       csrf: active.record.csrfToken,
       publicUrl: deps.publicUrl,
+      credentials: credentials.ok
+        ? credentials.value
+        : { password: outcome.value.passwordHash !== undefined, methods: [] },
+      altMethods,
+      enabledAltMethods: deps.altRegistry.list(),
       ...(extra.error === undefined ? {} : { error: extra.error }),
       ...(extra.displayName === undefined
         ? {}
@@ -526,7 +554,7 @@ async function handleUserRoute(
   const parts = rest.split("/").filter((part) => part !== "");
   // parts[0] — "users"; `…/users` без id сюда не попадает (см. routeAdminUi).
   const rawId = parts[1];
-  if (rawId === undefined || parts.length > 3) {
+  if (rawId === undefined || parts.length > 4) {
     sendNotFound(res);
     return;
   }
@@ -535,7 +563,8 @@ async function handleUserRoute(
     sendNotFound(res);
     return;
   }
-  const action = parts[2];
+  // `auth-methods/unlink` — единственное двухсегментное действие карточки (§7.6).
+  const action = parts.length <= 2 ? undefined : parts.slice(2).join("/");
   if (action === undefined) {
     if (!isReadMethod(req)) {
       methodNotAllowed(res, "GET");
@@ -596,7 +625,88 @@ async function handleUserAction(
     restoreUser(res, deps, active, userId);
     return;
   }
+  if (action === "auth-methods") {
+    linkKey(res, deps, active, userId, form);
+    return;
+  }
+  if (action === "auth-methods/unlink") {
+    unlinkKey(res, deps, active, userId, form);
+    return;
+  }
   sendNotFound(res);
+}
+
+/**
+ * `POST …/auth-methods`: привязать внешний ключ вручную (§7.6).
+ *
+ * Подписи не требуется — админ действует на основании внешнего подтверждения
+ * владения ключом; ошибки `invalid-external-id`, `external-id-taken`,
+ * `method-unavailable` показываются на карточке.
+ * @param res - ответ.
+ * @param deps - зависимости.
+ * @param active - сессия и админ.
+ * @param userId - логин.
+ * @param form - поля формы (`method`, `externalId`).
+ */
+function linkKey(
+  res: ServerResponse,
+  deps: AdminUiDeps,
+  active: ActiveAdmin,
+  userId: string,
+  form: Readonly<Record<string, string[]>>,
+): void {
+  const outcome = deps.service.linkAltIdentity(
+    userId,
+    {
+      method: firstValue(form, "method"),
+      externalId: firstValue(form, "externalId").trim(),
+    },
+    panelActor(active),
+  );
+  if (!outcome.ok) {
+    sendCardFor(res, deps, active, userId, {
+      status: statusForAdminError(outcome.error),
+      error: { action: "auth-methods", message: errorMessage(outcome.error) },
+    });
+    return;
+  }
+  sendRedirect(res, 303, userCardHref(userId));
+}
+
+/**
+ * `POST …/auth-methods/unlink`: отвязать ключ (§7.6).
+ *
+ * Guard `last-credential` действует и здесь: последний способ входа аккаунта
+ * снять нельзя, ошибка показывается на карточке.
+ * @param res - ответ.
+ * @param deps - зависимости.
+ * @param active - сессия и админ.
+ * @param userId - логин.
+ * @param form - поля формы (`method`, `externalId`).
+ */
+function unlinkKey(
+  res: ServerResponse,
+  deps: AdminUiDeps,
+  active: ActiveAdmin,
+  userId: string,
+  form: Readonly<Record<string, string[]>>,
+): void {
+  const outcome = deps.service.unlinkAltIdentity(
+    userId,
+    {
+      method: firstValue(form, "method"),
+      externalId: firstValue(form, "externalId"),
+    },
+    panelActor(active),
+  );
+  if (!outcome.ok) {
+    sendCardFor(res, deps, active, userId, {
+      status: statusForAdminError(outcome.error),
+      error: { action: "auth-methods", message: errorMessage(outcome.error) },
+    });
+    return;
+  }
+  sendRedirect(res, 303, userCardHref(userId));
 }
 
 /**

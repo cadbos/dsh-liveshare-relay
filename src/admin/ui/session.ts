@@ -18,6 +18,7 @@ import {
   sendText,
 } from "../../http/index.js";
 import type { AuthRegistry } from "../../auth/providers/registry.js";
+import type { AltAuthRegistry } from "../../auth/alt/registry.js";
 import type { RateLimiter } from "../../auth/rate-limit.js";
 import { safeReturnTo } from "../../auth/redirect.js";
 import {
@@ -56,6 +57,11 @@ export interface AdminUiDeps {
   /** Аудит: страница `/__liveshare/admin-ui/audit` читает последние события. */
   readonly audit: AuditStore;
   readonly auth: AuthRegistry;
+  /**
+   * Реестр альтернативных методов входа: кнопки «Sign in with …» на странице
+   * входа панели и блок «Sign-in methods» в карточке пользователя (§7.2, §7.6).
+   */
+  readonly altRegistry: AltAuthRegistry;
   readonly sessions: SessionService;
   readonly limiter: RateLimiter;
   readonly trustProxy: boolean;
@@ -197,7 +203,8 @@ export function handleAdminLoginPage(
     sendRedirect(res, 303, returnTo);
     return;
   }
-  sendAdminHtml(res, 200, renderAdminLoginPage({ returnTo }));
+  sendAdminHtml(res, 200, renderAdminLoginPage({
+      altMethods: deps.altRegistry.list(), returnTo }));
 }
 
 /**
@@ -225,6 +232,7 @@ export async function handleAdminLoginSubmit(
       res,
       429,
       renderAdminLoginPage({
+      altMethods: deps.altRegistry.list(),
         error: "Too many attempts. Try again later.",
         returnTo: ADMIN_UI_ROOT,
       }),
@@ -243,6 +251,7 @@ export async function handleAdminLoginSubmit(
       res,
       400,
       renderAdminLoginPage({
+      altMethods: deps.altRegistry.list(),
         error: "The form could not be read.",
         returnTo: ADMIN_UI_ROOT,
       }),
@@ -264,7 +273,8 @@ export async function handleAdminLoginSubmit(
     sendAdminHtml(
       res,
       401,
-      renderAdminLoginPage({ error: "Invalid user or password.", returnTo }),
+      renderAdminLoginPage({
+      altMethods: deps.altRegistry.list(), error: "Invalid user or password.", returnTo }),
     );
     return;
   }
@@ -275,6 +285,7 @@ export async function handleAdminLoginSubmit(
       res,
       403,
       renderAdminLoginPage({
+      altMethods: deps.altRegistry.list(),
         error: "Access denied — administrator privileges are required.",
         returnTo,
       }),

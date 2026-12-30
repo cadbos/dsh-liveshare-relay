@@ -1384,3 +1384,40 @@ describe("alt-auth: клиентская разметка", () => {
   });
 });
 
+describe("alt-auth: кнопки на страницах входа", () => {
+  it("owner-login и viewer-login показывают кнопку метода только когда он включён", async () => {
+    const on = await startRelay();
+    try {
+      const ownerHtml = await (
+        await fetch(`${on.baseUrl}/__liveshare/owner-login?returnTo=%2Fapp`)
+      ).text();
+      expect(ownerHtml).toContain("Sign in with Nostr");
+      expect(ownerHtml).toContain('data-scope="owner"');
+      expect(ownerHtml).toContain('data-return-to="/app"');
+      const viewerHtml = await (
+        await fetch(`${on.baseUrl}/__liveshare/viewer-login?returnTo=%2Fpage`)
+      ).text();
+      expect(viewerHtml).toContain("Sign in with Nostr");
+      expect(viewerHtml).toContain('data-scope="viewer"');
+    } finally {
+      await on.relay.close();
+      rmSync(on.dir, { recursive: true, force: true });
+    }
+
+    const off = await startRelay({ RELAY_AUTH_METHODS: "" });
+    try {
+      const ownerHtml = await (
+        await fetch(`${off.baseUrl}/__liveshare/owner-login`)
+      ).text();
+      expect(ownerHtml).not.toContain("Sign in with Nostr");
+      const viewerHtml = await (
+        await fetch(`${off.baseUrl}/__liveshare/viewer-login`)
+      ).text();
+      expect(viewerHtml).not.toContain("Sign in with Nostr");
+    } finally {
+      await off.relay.close();
+      rmSync(off.dir, { recursive: true, force: true });
+    }
+  });
+});
+

@@ -167,10 +167,19 @@ export function createRelay(config: RelayConfig): Relay {
   const stores = openStores(config.databasePath);
   // users.yaml доливается на каждом старте: новые пользователи добавляются,
   // существующие (в том числе мягко удалённые в панели) не перетираются.
-  bootstrapUsersFromYaml(stores.users, config.usersFile, Date.now(), logger);
+  bootstrapUsersFromYaml(
+    stores.users,
+    config.usersFile,
+    Date.now(),
+    logger,
+    stores.authMethods,
+  );
   const users = new UserDirectory(stores.users);
   const auth = buildAuthRegistry(users, config.authProviders);
   const sessions = new SessionService(stores.sessions, config.sessionTtlMs);
+  // Альтернативные способы входа (§1.7–§1.9): методы, включённые в
+  // RELAY_AUTH_METHODS; неизвестный id уже отсеян конфигом на старте.
+  const altRegistry = new AltAuthRegistry(buildAltAuthMethods(), config.authMethods);
   const loginLimiter = new RateLimiter(
     config.loginMaxAttempts,
     config.loginWindowMs,
@@ -205,6 +214,7 @@ export function createRelay(config: RelayConfig): Relay {
     users,
     auth,
     sessions,
+    altRegistry,
     limiter: loginLimiter,
     trustProxy: config.trustProxy,
     publicUrl: config.publicUrl,
@@ -215,6 +225,7 @@ export function createRelay(config: RelayConfig): Relay {
     users,
     auth,
     sessions,
+    altRegistry,
     limiter: loginLimiter,
     trustProxy: config.trustProxy,
     publicUrl: config.publicUrl,
@@ -236,14 +247,12 @@ export function createRelay(config: RelayConfig): Relay {
     audit: stores.audit,
     invites: stores.invites,
     authMethods: stores.authMethods,
+    altRegistry,
     sessions,
     publicUrl: config.publicUrl,
     inviteTtlMs: config.inviteTtlMs,
     now,
   });
-  // Альтернативный вход по ключу (§1.7–§1.9): методы, включённые в
-  // RELAY_AUTH_METHODS; неизвестный id уже отсеян конфигом на старте.
-  const altRegistry = new AltAuthRegistry(buildAltAuthMethods(), config.authMethods);
   const altAuthDeps: AltAuthDeps = {
     registry: altRegistry,
     users: stores.users,
@@ -285,6 +294,7 @@ export function createRelay(config: RelayConfig): Relay {
     users: stores.users,
     audit: stores.audit,
     auth,
+    altRegistry,
     sessions,
     limiter: loginLimiter,
     trustProxy: config.trustProxy,
@@ -296,6 +306,7 @@ export function createRelay(config: RelayConfig): Relay {
   const registerDeps: RegisterDeps = {
     service: adminService,
     sessions,
+    altRegistry,
     trustProxy: config.trustProxy,
     publicUrl: config.publicUrl,
     maxBodyBytes: config.maxRequestBodyBytes,
@@ -309,6 +320,8 @@ export function createRelay(config: RelayConfig): Relay {
     sessions,
     limiter: loginLimiter,
     audit: stores.audit,
+    altRegistry,
+    admin: adminService,
     trustProxy: config.trustProxy,
     publicUrl: config.publicUrl,
     maxBodyBytes: config.maxRequestBodyBytes,

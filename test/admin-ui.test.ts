@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { hashToken } from "../src/store/index.js";
 import { hashPassword } from "../src/auth/users.js";
+import { formatNostrExternalId } from "../src/auth/alt/nostr.js";
 import { createRelay, type Relay } from "../src/main.js";
 import { loadConfig } from "../src/config/index.js";
 
@@ -991,5 +992,211 @@ describe("админ-панель: аудит", () => {
     ).text();
     expect(filtered).toContain("user=owner1");
     expect(filtered).not.toContain("user=viewer1");
+  });
+});
+
+describe("админ-панель: способы входа (альт-вход)", () => {
+  let running: Running;
+  const TOKEN = "admin-token-0123456789abcdef";
+  const KEY = "ab".repeat(32);
+  const OTHER_KEY = "cd".repeat(32);
+
+  beforeEach(async () => {
+    running = await startRelay({
+      RELAY_AUTH_METHODS: "nostr",
+      RELAY_ADMIN_TOKEN: TOKEN,
+    });
+  });
+
+  afterEach(async () => {
+    await running.relay.close();
+    rmSync(running.dir, { recursive: true, force: true });
+  });
+
+  it("страница входа показывает кнопку метода только при включённом методе", async () => {
+    const html = await (
+      await fetch(`${running.baseUrl}/__liveshare/admin-ui/login`)
+    ).text();
+    expect(html).toContain("Sign in with Nostr");
+    expect(html).toContain('data-purpose="login"');
+    expect(html).toContain('data-scope="admin"');
+
+    const off = await startRelay({ RELAY_ADMIN_UI_ENABLED: "true" });
+    try {
+      const offHtml = await (
+        await fetch(`${off.baseUrl}/__liveshare/admin-ui/login`)
+      ).text();
+      expect(offHtml).not.toContain("Sign in with Nostr");
+    } finally {
+      await off.relay.close();
+      rmSync(off.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("карточка: форма Link key привязывает ключ, pending activation исчезает", async () => {
+    running.relay.stores.users.create({
+      userId: "keyonly",
+      subjectId: "keyonly",
+      displayName: "Key Only",
+      passwordHash: undefined,
+      roles: ["viewer"],
+      now: Date.now(),
+    });
+    const session = await adminLogin(running);
+    const before = await (
+      await getUi(running, "/__liveshare/admin-ui/", session.cookie)
+    ).text();
+    expect(before).toContain("pending activation");
+
+    const card = await (
+      await getUi(running, "/__liveshare/admin-ui/users/keyonly", session.cookie)
+    ).text();
+    expect(card).toContain("Sign-in methods");
+    expect(card).toContain(
+      'action="/__liveshare/admin-ui/users/keyonly/auth-methods"',
+    );
+
+    const link = await postForm(
+      running.baseUrl,
+      "/__liveshare/admin-ui/users/keyonly/auth-methods",
+      session.cookie,
+      { csrf: session.csrf, method: "nostr", externalId: KEY },
+    );
+    expect(link.status).toBe(303);
+    expect(running.relay.stores.authMethods.findUserIdByExternalId("nostr", KEY)).toBe(
+      "keyonly",
+    );
+
+    const after = await (
+      await getUi(running, "/__liveshare/admin-ui/", session.cookie)
+    ).text();
+    // Аккаунт с ключом больше не «ожидает активации», зато есть бейдж метода.
+    expect(after).not.toContain("pending activation");
+    expect(after).toContain('<span class="badge ok">nostr</span>');
+    const cardAfter = await (
+      await getUi(running, "/__liveshare/admin-ui/users/keyonly", session.cookie)
+    ).text();
+    expect(cardAfter).toContain(formatNostrExternalId(KEY));
+  });
+
+  it("ошибки привязки и отвязки показываются на карточке", async () => {
+    running.relay.stores.users.create({
+      userId: "keyonly",
+      subjectId: "keyonly",
+      displayName: "Key Only",
+      passwordHash: undefined,
+      roles: ["viewer"],
+      now: Date.now(),
+    });
+    const session = await adminLogin(running);
+    const bad = await postForm(
+      running.baseUrl,
+      "/__liveshare/admin-ui/users/keyonly/auth-methods",
+      session.cookie,
+      { csrf: session.csrf, method: "nostr", externalId: "not-a-key" },
+    );
+    expect(bad.status).toBe(400);
+    expect(await bad.text()).toContain("That does not look like a valid public key.");
+
+    await postForm(
+      running.baseUrl,
+      "/__liveshare/admin-ui/users/keyonly/auth-methods",
+      session.cookie,
+      { csrf: session.csrf, method: "nostr", externalId: KEY },
+    );
+    const taken = await postForm(
+      running.baseUrl,
+      "/__liveshare/admin-ui/users/viewer1/auth-methods",
+      session.cookie,
+      { csrf: session.csrf, method: "nostr", externalId: KEY },
+    );
+    expect(taken.status).toBe(409);
+    expect(await taken.text()).toContain(
+      "This key is already linked to another account.",
+    );
+
+    // У keyonly нет пароля и ключ один — снять нельзя.
+    const last = await postForm(
+      running.baseUrl,
+      "/__liveshare/admin-ui/users/keyonly/auth-methods/unlink",
+      session.cookie,
+      { csrf: session.csrf, method: "nostr", externalId: KEY },
+    );
+    expect(last.status).toBe(409);
+    expect(await last.text()).toContain(
+      "Add a password or another key before unlinking the last one.",
+    );
+    // Ключ остался на месте.
+    expect(running.relay.stores.authMethods.findUserIdByExternalId("nostr", KEY)).toBe(
+      "keyonly",
+    );
+  });
+
+  it("JSON-API: POST /users с authMethods и маршруты auth-methods", async () => {
+    const authHeader = { authorization: `Bearer ${TOKEN}` };
+    const created = await fetch(`${running.baseUrl}/__liveshare/admin/users`, {
+      method: "POST",
+      headers: { ...authHeader, "content-type": "application/json" },
+      body: JSON.stringify({
+        userId: "jsonkey",
+        roles: ["viewer"],
+        authMethods: [{ method: "nostr", externalId: formatNostrExternalId(KEY) }],
+      }),
+    });
+    expect(created.status).toBe(201);
+    const createdBody = (await created.json()) as { user: Record<string, unknown> };
+    expect(createdBody.user["pendingActivation"]).toBe(false);
+    expect(createdBody.user["hasPassword"]).toBe(false);
+    expect(createdBody.user["authMethods"]).toEqual([
+      { method: "nostr", externalId: KEY },
+    ]);
+
+    const list = await fetch(
+      `${running.baseUrl}/__liveshare/admin/users/jsonkey/auth-methods`,
+      { headers: authHeader },
+    );
+    expect(list.status).toBe(200);
+    const listBody = (await list.json()) as {
+      password: boolean;
+      methods: readonly Record<string, unknown>[];
+    };
+    expect(listBody.password).toBe(false);
+    expect(listBody.methods).toHaveLength(1);
+    expect(listBody.methods[0]?.["method"]).toBe("nostr");
+    expect(listBody.methods[0]?.["externalId"]).toBe(KEY);
+
+    const link = await fetch(
+      `${running.baseUrl}/__liveshare/admin/users/viewer1/auth-methods`,
+      {
+        method: "POST",
+        headers: { ...authHeader, "content-type": "application/json" },
+        body: JSON.stringify({ method: "nostr", externalId: OTHER_KEY }),
+      },
+    );
+    expect(link.status).toBe(201);
+    expect(await link.json()).toEqual({ method: "nostr", externalId: OTHER_KEY });
+
+    const unlink = await fetch(
+      `${running.baseUrl}/__liveshare/admin/users/viewer1/auth-methods`,
+      {
+        method: "DELETE",
+        headers: { ...authHeader, "content-type": "application/json" },
+        body: JSON.stringify({ method: "nostr", externalId: OTHER_KEY }),
+      },
+    );
+    expect(unlink.status).toBe(200);
+    expect(await unlink.json()).toEqual({ unlinked: true });
+
+    // Последний способ входа через API не снимается.
+    const last = await fetch(
+      `${running.baseUrl}/__liveshare/admin/users/jsonkey/auth-methods`,
+      {
+        method: "DELETE",
+        headers: { ...authHeader, "content-type": "application/json" },
+        body: JSON.stringify({ method: "nostr", externalId: KEY }),
+      },
+    );
+    expect(last.status).toBe(409);
+    expect(await last.json()).toEqual({ error: "last-credential" });
   });
 });

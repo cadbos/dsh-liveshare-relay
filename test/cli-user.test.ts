@@ -13,6 +13,7 @@ import { runCli } from "../src/cli/index.js";
 import { bootstrapUsersFromYaml, type ImportLogger } from "../src/auth/import.js";
 import { DEFAULT_INVITE_TTL_MS } from "../src/admin/invites.js";
 import { UsersFileError } from "../src/auth/users.js";
+import { formatNostrExternalId } from "../src/auth/alt/nostr.js";
 import type { LogContext } from "../src/log/index.js";
 
 /** Результат перехваченной CLI-команды. */
@@ -936,5 +937,135 @@ describe("runCli (группа share)", () => {
       process.stderr.write = original;
     }
     expect(written).toContain("relay share show-policy");
+  });
+});
+
+describe("runUserCommand: привязка ключей (альт-вход)", () => {
+  let stores: Stores;
+  const KEY = "ab".repeat(32);
+  const OTHER = "cd".repeat(32);
+
+  beforeEach(async () => {
+    stores = openStores(":memory:");
+    await runUserCommand("add", ["alice", "--password", "password123"], stores);
+  });
+
+  afterEach(() => {
+    stores.db.close();
+  });
+
+  it("bind, methods и unbind показывают npub1…", async () => {
+    const npub = formatNostrExternalId(KEY);
+    const bind = await capture(() => runUserCommand("bind", ["alice", npub], stores));
+    expect(bind.code).toBe(0);
+    expect(bind.stdout).toContain(`linked alice nostr ${npub}`);
+    expect(stores.authMethods.findUserIdByExternalId("nostr", KEY)).toBe("alice");
+
+    const methods = await capture(() => runUserCommand("methods", ["alice"], stores));
+    expect(methods.code).toBe(0);
+    expect(methods.stdout).toContain("password: set");
+    expect(methods.stdout).toContain(`nostr\t${npub}\t`);
+
+    const unbind = await capture(() => runUserCommand("unbind", ["alice", KEY], stores));
+    expect(unbind.code).toBe(0);
+    expect(unbind.stdout).toContain(`unlinked alice nostr ${npub}`);
+    expect(stores.authMethods.findUserIdByExternalId("nostr", KEY)).toBeUndefined();
+  });
+
+  it("bind/unbind: ошибки invalid-external-id, method-unavailable, external-id-taken, last-credential", async () => {
+    const bad = await capture(() => runUserCommand("bind", ["alice", "not-a-key"], stores));
+    expect(bad.code).toBe(1);
+    expect(bad.stderr).toContain("invalid-external-id");
+    const unknown = await capture(() =>
+      runUserCommand("bind", ["alice", KEY, "--method", "webauthn"], stores),
+    );
+    expect(unknown.code).toBe(1);
+    expect(unknown.stderr).toContain("method-unavailable");
+    const missing = await capture(() => runUserCommand("bind", ["ghost", KEY], stores));
+    expect(missing.code).toBe(1);
+    expect(missing.stderr).toContain("user-not-found");
+
+    await runUserCommand("add", ["keyonly", "--npub", formatNostrExternalId(OTHER)], stores);
+    const taken = await capture(() => runUserCommand("bind", ["alice", OTHER], stores));
+    expect(taken.code).toBe(1);
+    expect(taken.stderr).toContain("external-id-taken");
+    const last = await capture(() => runUserCommand("unbind", ["keyonly", OTHER], stores));
+    expect(last.code).toBe(1);
+    expect(last.stderr).toContain("last-credential");
+  });
+
+  it("add --npub создаёт аккаунт сразу активированным и без пароля", async () => {
+    await runUserCommand("add", ["keyonly", "--npub", formatNostrExternalId(KEY)], stores);
+    expect(stores.users.get("keyonly")?.passwordHash).toBeUndefined();
+    expect(stores.users.hasCredential("keyonly")).toBe(true);
+    expect(stores.authMethods.findUserIdByExternalId("nostr", KEY)).toBe("keyonly");
+    const methods = await capture(() => runUserCommand("methods", ["keyonly"], stores));
+    expect(methods.stdout).toContain("password: not set");
+  });
+
+  it("import с nostrPubkey создаёт привязку, export пишет npub1…", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "relay-cli-alt-"));
+    try {
+      const npub = formatNostrExternalId(KEY);
+      const importPath = join(dir, "in.yaml");
+      writeFileSync(
+        importPath,
+        `users:
+  nostr1:
+    subjectId: nostr1
+    displayName: Nostr One
+    password: scrypt$c2FsdA$aGFzaA
+    nostrPubkey: ${npub}
+    roles:
+      - viewer
+`,
+        "utf8",
+      );
+      expect(await runUserCommand("import", [importPath], stores)).toBe(0);
+      expect(stores.authMethods.findUserIdByExternalId("nostr", KEY)).toBe("nostr1");
+
+      const exportPath = join(dir, "out.yaml");
+      expect(await runUserCommand("export", [exportPath], stores)).toBe(0);
+      const text = readFileSync(exportPath, "utf8");
+      expect(text).toContain(`nostrPubkey: ${npub}`);
+
+      // Экспорт → импорт в чистую БД возвращает привязку.
+      const second = openStores(":memory:");
+      try {
+        expect(await runUserCommand("import", [exportPath], second)).toBe(0);
+        expect(second.authMethods.findUserIdByExternalId("nostr", KEY)).toBe("nostr1");
+      } finally {
+        second.db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("импорт записи с занятым ключом пропускает её с предупреждением", async () => {
+    await runUserCommand("bind", ["alice", KEY], stores);
+    const dir = mkdtempSync(join(tmpdir(), "relay-cli-alt-"));
+    try {
+      const importPath = join(dir, "in.yaml");
+      writeFileSync(
+        importPath,
+        `users:
+  dup:
+    subjectId: dup
+    password: scrypt$c2FsdA$aGFzaA
+    nostrPubkey: ${formatNostrExternalId(KEY)}
+    roles:
+      - viewer
+`,
+        "utf8",
+      );
+      // Таблица непуста: негодная запись — предупреждение, а не падение импорта.
+      const result = await capture(() => runUserCommand("import", [importPath], stores));
+      expect(result.code).toBe(0);
+      expect(result.stderr).toContain("already linked");
+      expect(stores.users.get("dup")).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

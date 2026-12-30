@@ -28,6 +28,9 @@ import {
   type AdminErrorCode,
   type AdminService,
 } from "./service.js";
+import type { AltAuthRegistry } from "../auth/alt/registry.js";
+import type { AltAuthMethod } from "../auth/alt/types.js";
+import { renderAltAuthBlock, renderAltAuthScript } from "../auth/alt/client.js";
 import {
   escapeHtml,
   renderCheckbox,
@@ -48,6 +51,8 @@ const MAX_DISPLAY_NAME_LENGTH = 120;
 export interface RegisterDeps {
   readonly service: AdminService;
   readonly sessions: SessionService;
+  /** Реестр ALT-методов: блок «or activate with a key» (§4.4). */
+  readonly altRegistry: AltAuthRegistry;
   readonly trustProxy: boolean;
   readonly publicUrl: string;
   readonly maxBodyBytes: number;
@@ -94,9 +99,22 @@ export function renderRegisterForm(options: {
   readonly token: string;
   readonly values?: FormValues;
   readonly error?: string;
+  /** Включённые ALT-методы: блок «or activate with a key» (§4.4). */
+  readonly altMethods?: readonly AltAuthMethod[];
 }): string {
   const values = options.values ?? DEFAULT_VALUES;
   const roles = values.roles;
+  const altMethods = options.altMethods ?? [];
+  // Форма пароля остаётся целиком: пользователь выбирает одно из двух (§4.4).
+  // Поля Login/Display name и чекбоксы ролей уходят в `verify` и для ключа.
+  const altBlocks = altMethods
+    .map(
+      (method) =>
+        `${renderAltAuthBlock({ method, purpose: "register", inviteToken: options.token })}
+<p class="lede">Your key becomes the sign-in method for this account; no password is set.</p>`,
+    )
+    .join("\n");
+  const altScript = altMethods.length === 0 ? "" : renderAltAuthScript();
   const body = `<main>
 <h1>Create your relay account</h1>
 <p class="lede">Choose a login and a password. The login is also the identity this relay uses for your shares.</p>
@@ -117,7 +135,8 @@ ${renderError(options.error)}
   <label for="confirm">Confirm password</label>
   <input id="confirm" name="confirm" type="password" autocomplete="new-password" minlength="${String(MIN_PASSWORD_LENGTH)}" required>
   <button type="submit">Create account</button>
-</form>
+</form>${altBlocks}
+${altScript}
 </main>`;
   return renderDocument({
     title: "Create your relay account",
@@ -177,7 +196,8 @@ export async function routeRegister(
       sendHtml(res, 400, renderInvalidLink());
       return true;
     }
-    sendHtml(res, 200, renderRegisterForm({ token }));
+    sendHtml(res, 200, renderRegisterForm({
+      altMethods: deps.altRegistry.list(), token }));
     return true;
   }
   if (req.method !== "POST") {
@@ -233,7 +253,8 @@ async function handleSubmit(
   const password = firstValue(form, "password");
   const confirm = firstValue(form, "confirm");
   const fail = (message: string): void => {
-    sendHtml(res, 400, renderRegisterForm({ token, values, error: message }));
+    sendHtml(res, 400, renderRegisterForm({
+      altMethods: deps.altRegistry.list(), token, values, error: message }));
   };
 
   if (values.displayName.length > MAX_DISPLAY_NAME_LENGTH) {

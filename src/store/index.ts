@@ -1112,6 +1112,11 @@ export interface CreateUserInput {
   readonly providerId?: string;
   readonly tenantId?: string;
   readonly disabled?: boolean;
+  /**
+   * Привязки внешних ключей, создаваемые в той же транзакции, что и аккаунт
+   * (`user_auth_methods`, §1.4, §7.6). Конфликт ключа откатывает всё создание.
+   */
+  readonly authMethods?: readonly ImportAuthMethod[];
   readonly now: number;
 }
 
@@ -1128,6 +1133,20 @@ export interface ImportUsersResult {
   /** Сколько записей пропущено (id или subject_id уже заняты). */
   readonly skipped: number;
 }
+
+/** Внешний ключ, импортируемый вместе с пользователем (§1.4). */
+export interface ImportAuthMethod {
+  /** id метода (`nostr`). */
+  readonly method: string;
+  /** Канонический внешний id: для `nostr` — hex pubkey в нижнем регистре. */
+  readonly externalId: string;
+}
+
+/**
+ * Запись импорта пользователя: данные аккаунта плюс необязательные привязки
+ * внешних ключей (`user_auth_methods` пишутся в той же транзакции, §1.4).
+ */
+export type ImportUserRecord = Omit<CreateUserInput, "now">;
 
 /** Расширенный код ошибки SQLite «UNIQUE constraint failed» (SQLITE_CONSTRAINT_UNIQUE). */
 const SQLITE_CONSTRAINT_UNIQUE = 2067;
@@ -1209,6 +1228,9 @@ export class UserStore {
         input.now,
       );
     this.setRolesInternal(input.userId, input.roles);
+    for (const binding of input.authMethods ?? []) {
+      this.insertImportedAuthMethod(input.userId, binding, input.now);
+    }
   }
 
   /**
@@ -1541,7 +1563,7 @@ export class UserStore {
    * @returns сколько пользователей добавлено и сколько пропущено.
    */
   importUsers(
-    records: readonly Omit<CreateUserInput, "now">[],
+    records: readonly ImportUserRecord[],
     now: number,
   ): ImportUsersResult {
     if (records.length === 0) return { added: 0, skipped: 0 };
@@ -1560,12 +1582,45 @@ export class UserStore {
           this.createInternal({ ...record, now });
           added += 1;
         } catch (error) {
-          if (!isUniqueSubjectError(error)) throw error;
-          skipped += 1;
+          if (isUniqueSubjectError(error)) {
+            skipped += 1;
+            continue;
+          }
+          if (isUniqueAuthMethodError(error)) {
+            // Ключ занят другим аккаунтом (гонка): запись пропускается целиком,
+            // только что созданный пользователь откатывается вручную.
+            this.db.prepare("DELETE FROM users WHERE user_id = ?").run(record.userId);
+            skipped += 1;
+            continue;
+          }
+          throw error;
         }
       }
       return { added, skipped };
     });
+  }
+
+  /**
+   * Привязать импортированный ключ к только что созданному пользователю.
+   *
+   * Пишется отдельно от `AuthMethodStore`, чтобы импорт оставался одной
+   * транзакцией `UserStore.importUsers` (§1.4): пользователь и его привязка
+   * появляются вместе или не появляются вовсе.
+   * @param userId - id созданного пользователя.
+   * @param binding - метод и канонический внешний ключ.
+   * @param now - текущее время.
+   */
+  private insertImportedAuthMethod(
+    userId: string,
+    binding: ImportAuthMethod,
+    now: number,
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO user_auth_methods (user_id, method, external_id, created_at, last_used_at)
+         VALUES (?, ?, ?, ?, NULL)`,
+      )
+      .run(userId, binding.method, binding.externalId, now);
   }
 
   private toStoredUser(row: Record<string, unknown>): StoredUser {
@@ -1977,6 +2032,54 @@ export class AuthMethodStore {
       )
       .run(userId, method, externalId);
     return Number(result.changes) === 1;
+  }
+
+  /**
+   * Отвязать ключ, не оставляя аккаунт без способа входа (§2.4, §7.6).
+   *
+   * Проверка «последнего способа» и удаление идут одной транзакцией
+   * `BEGIN IMMEDIATE`: два параллельных `unlink` (последний ключ и сброс пароля)
+   * не могут оба пройти проверку и оставить аккаунт без входа. Пароль — это
+   * `users.password_hash IS NOT NULL`; привязки считаются по `user_auth_methods`.
+   * @param userId - id пользователя.
+   * @param method - id метода.
+   * @param externalId - канонический внешний id.
+   * @returns `'unlinked'` — привязка удалена; `'not-found'` — такой привязки нет;
+   *   `'last-credential'` — это последний способ входа аккаунта.
+   */
+  unlinkGuarded(
+    userId: string,
+    method: string,
+    externalId: string,
+  ): "unlinked" | "not-found" | "last-credential" {
+    const run = (): "unlinked" | "not-found" | "last-credential" => {
+      const existing = this.db
+        .prepare(
+          `SELECT 1 AS present FROM user_auth_methods
+            WHERE user_id = ? AND method = ? AND external_id = ?`,
+        )
+        .get(userId, method, externalId) as { present: number } | undefined;
+      if (existing === undefined) return "not-found";
+      const row = this.db
+        .prepare("SELECT password_hash FROM users WHERE user_id = ?")
+        .get(userId) as { password_hash: string | null } | undefined;
+      const hasPassword =
+        row?.password_hash !== null && row?.password_hash !== undefined;
+      if (!hasPassword && this.countByUser(userId) <= 1) return "last-credential";
+      this.unlink(userId, method, externalId);
+      return "unlinked";
+    };
+    if (this.db.isTransaction) return run();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = run();
+      if (result === "unlinked") this.db.exec("COMMIT");
+      else this.db.exec("ROLLBACK");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   /**

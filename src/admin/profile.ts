@@ -23,6 +23,9 @@ import {
   sendText,
 } from "../http/index.js";
 import type { AuthRegistry } from "../auth/providers/registry.js";
+import type { AltAuthRegistry } from "../auth/alt/registry.js";
+import type { AltAuthMethod } from "../auth/alt/types.js";
+import { renderAltAuthBlock, renderAltAuthScript } from "../auth/alt/client.js";
 import type { RateLimiter } from "../auth/rate-limit.js";
 import { USER_ROLES, type UserRole } from "../auth/roles.js";
 import {
@@ -34,6 +37,7 @@ import {
   type SessionService,
 } from "../auth/session.js";
 import { hashPassword } from "../auth/users.js";
+import { toIsoString } from "../shared/crypto.js";
 import type {
   AuditStore,
   SessionRecord,
@@ -41,13 +45,19 @@ import type {
   UserStore,
 } from "../store/index.js";
 import { renderDshSetupInstructions } from "./dsh-setup.js";
-import { MIN_PASSWORD_LENGTH, relayActorKey } from "./service.js";
+import {
+  MIN_PASSWORD_LENGTH,
+  relayActorKey,
+  type AdminService,
+  type AuthMethodsView,
+} from "./service.js";
 import {
   escapeHtml,
   renderCheckbox,
   renderDocument,
   renderError,
   renderNotice,
+  renderTable,
 } from "./ui/html.js";
 
 /** Путь страницы профиля. */
@@ -55,6 +65,9 @@ export const PROFILE_PATH = "/__liveshare/profile";
 
 /** Путь выхода из всех сессий. */
 export const PROFILE_LOGOUT_PATH = "/__liveshare/profile/logout";
+
+/** Путь отвязки ключа из профиля (§6.4). */
+export const PROFILE_UNLINK_PATH = "/__liveshare/profile/auth-methods/unlink";
 
 /** Куда уходит посетитель без валидного сеанса (§6.1). */
 export const PROFILE_LOGIN_URL =
@@ -79,6 +92,10 @@ export interface ProfileDeps {
   readonly sessions: SessionService;
   readonly limiter: RateLimiter;
   readonly audit: AuditStore;
+  /** Реестр ALT-методов: кнопки Link и подписи способов входа (§6.4). */
+  readonly altRegistry: AltAuthRegistry;
+  /** Админ-сервис: список способов входа и отвязка с guard'ом `last-credential`. */
+  readonly admin: AdminService;
   readonly trustProxy: boolean;
   readonly publicUrl: string;
   readonly maxBodyBytes: number;
@@ -230,9 +247,12 @@ function firstValue(form: Readonly<Record<string, string[]>>, name: string): str
 /** Сохранённое действие — флеш после редиректа (PRG). */
 type SavedAction = "profile" | "password" | "roles";
 
+/** Секции страницы, к которым может относиться ошибка формы. */
+type ProfileSection = SavedAction | "auth-methods";
+
 /** Ошибка формы: какую секцию подсветить и что сказать. */
 interface FormError {
-  readonly action: SavedAction;
+  readonly action: ProfileSection;
   readonly message: string;
 }
 
@@ -240,6 +260,10 @@ interface FormError {
 interface PageState {
   readonly welcome?: boolean;
   readonly saved?: SavedAction;
+  /** `?linked=<method>`: ключ только что привязан (§6.4). */
+  readonly linked?: string;
+  /** `?unlinked=1`: ключ только что отвязан (§6.4). */
+  readonly unlinked?: boolean;
   readonly error?: FormError;
   /** Значение поля displayName (при ошибке формы). */
   readonly displayName?: string;
@@ -269,7 +293,7 @@ function savedMessage(saved: SavedAction | undefined): string | undefined {
  */
 function sectionError(
   state: PageState,
-  action: SavedAction,
+  action: ProfileSection,
 ): string | undefined {
   return state.error !== undefined && state.error.action === action
     ? state.error.message
@@ -329,6 +353,12 @@ export function renderProfilePage(options: {
   readonly csrf: string;
   readonly publicUrl: string;
   readonly state?: PageState;
+  /** Способы входа: пароль и привязки ключей (§6.4). */
+  readonly credentials?: AuthMethodsView;
+  /** Методы, известные сборке (подписи и `npub1…`). */
+  readonly altMethods?: readonly AltAuthMethod[];
+  /** Включённые методы: кнопки Link и клиентский скрипт (§6.4). */
+  readonly enabledAltMethods?: readonly AltAuthMethod[];
 }): string {
   const { user, csrf } = options;
   const state = options.state ?? {};
@@ -336,10 +366,26 @@ export function renderProfilePage(options: {
   const selected =
     state.roles ??
     user.roles.filter((role) => PROFILE_ROLES.includes(role));
+  const credentials: AuthMethodsView = options.credentials ?? {
+    password: user.passwordHash !== undefined,
+    methods: [],
+  };
+  const altMethods = options.altMethods ?? [];
+  const enabledAltMethods = options.enabledAltMethods ?? altMethods;
+  const methodById = (id: string): AltAuthMethod | undefined =>
+    altMethods.find((method) => method.id === id);
+  const linkedLabel =
+    state.linked === undefined || state.linked === ""
+      ? undefined
+      : `${methodById(state.linked)?.label ?? state.linked} key linked.`;
 
   const banners = [
     renderNotice(state.welcome === true ? "Account created" : undefined),
     renderNotice(savedMessage(state.saved)),
+    renderNotice(linkedLabel),
+    renderNotice(
+      state.unlinked === true ? "Key unlinked. Other devices were signed out." : undefined,
+    ),
   ].join("");
 
   const header = `<header>
@@ -386,6 +432,61 @@ ${renderError(sectionError(state, "password"))}
 </form>
 </section>`;
 
+  const methodRows = credentials.methods.map((binding) => {
+    const method = methodById(binding.method);
+    const shownKey =
+      method === undefined
+        ? binding.externalId
+        : method.formatExternalId(binding.externalId);
+    const unlink = `<form method="post" action="${PROFILE_UNLINK_PATH}" class="inline">
+  <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+  <input type="hidden" name="method" value="${escapeHtml(binding.method)}">
+  <input type="hidden" name="externalId" value="${escapeHtml(binding.externalId)}">
+  <button class="secondary" type="submit">Unlink</button>
+</form>`;
+    return [
+      escapeHtml(method?.label ?? binding.method),
+      `<code>${escapeHtml(shownKey)}</code>`,
+      escapeHtml(toIsoString(binding.createdAt)),
+      binding.lastUsedAt === undefined
+        ? "never"
+        : escapeHtml(toIsoString(binding.lastUsedAt)),
+      unlink,
+    ];
+  });
+  const passwordRow = [
+    "Password",
+    credentials.password ? "set" : "not set (you sign in with a key)",
+    "",
+    "",
+    "",
+  ];
+  // Кнопка Link — для каждого включённого метода, ещё не привязанного к аккаунту:
+  // привязка идёт клиентским потоком §1.9 с доказательством владения ключом.
+  const linkButtons = enabledAltMethods
+    .filter(
+      (method) => !credentials.methods.some((binding) => binding.method === method.id),
+    )
+    .map((method) => renderAltAuthBlock({ method, purpose: "link", csrf }))
+    .join("\n");
+  // Блок показывается, если включён хотя бы один метод или привязки уже есть:
+  // выключенный метод не должен «прятать» то, что нужно отвязать (§6.4).
+  const showSignInMethods =
+    enabledAltMethods.length > 0 || credentials.methods.length > 0;
+  const signInMethodsSection = showSignInMethods
+    ? `<section id="auth-methods">
+<h2>Sign-in methods</h2>
+${renderError(sectionError(state, "auth-methods"))}
+${renderTable({
+  head: ["Method", "Key", "Linked", "Last used", ""],
+  rows: [passwordRow, ...methodRows],
+  empty: "No sign-in methods.",
+})}
+${linkButtons}
+</section>`
+    : "";
+  const altScript = linkButtons === "" ? "" : renderAltAuthScript();
+
   const ownerWarning = user.roles.includes("owner")
     ? renderCheckbox(
         "confirmRemoveOwner",
@@ -428,8 +529,10 @@ ${header}
 ${banners}
 ${profileSection}
 ${passwordSection}
+${signInMethodsSection}
 ${rolesSection}
 ${dshSection}
+${altScript}
 </main>`;
   return renderDocument({ title: "Your profile", body });
 }
@@ -455,6 +558,15 @@ export async function routeProfile(
       return true;
     }
     await handleLogout(req, res, deps);
+    return true;
+  }
+  if (url.pathname === PROFILE_UNLINK_PATH) {
+    if (req.method !== "POST") {
+      res.setHeader("allow", "POST");
+      sendText(res, 405, "method not allowed");
+      return true;
+    }
+    await handleUnlinkKey(req, res, deps);
     return true;
   }
   if (url.pathname !== PROFILE_PATH) return false;
@@ -491,22 +603,46 @@ function handlePage(
     return;
   }
   const saved = url.searchParams.get("saved");
+  const linked = (url.searchParams.get("linked") ?? "").trim();
   const state: PageState = {
     welcome: url.searchParams.get("welcome") === "1",
     ...(saved === "profile" || saved === "password" || saved === "roles"
       ? { saved }
       : {}),
+    ...(linked === "" ? {} : { linked }),
+    ...(url.searchParams.get("unlinked") === "1" ? { unlinked: true } : {}),
   };
-  sendHtml(
-    res,
-    200,
-    renderProfilePage({
-      user: active.user,
-      csrf: active.record.csrfToken,
-      publicUrl: deps.publicUrl,
-      state,
-    }),
-  );
+  sendHtml(res, 200, renderProfilePage(pageOptionsFor(deps, active, state)));
+}
+
+/**
+ * Опции рендера профиля: способы входа из `AdminService` и включённые ALT-методы.
+ * @param deps - зависимости.
+ * @param active - сеанс и пользователь.
+ * @param state - состояние страницы (флеши, ошибка).
+ * @returns опции для `renderProfilePage`.
+ */
+function pageOptionsFor(
+  deps: ProfileDeps,
+  active: ActiveProfile,
+  state?: PageState,
+): Parameters<typeof renderProfilePage>[0] {
+  const credentials = deps.admin.getAuthMethods(active.user.userId);
+  const altMethods = deps.altRegistry
+    .knownIds()
+    .map((id) => deps.altRegistry.knownMethod(id))
+    .filter((method): method is AltAuthMethod => method !== undefined);
+  return {
+    user: active.user,
+    csrf: active.record.csrfToken,
+    publicUrl: deps.publicUrl,
+    ...(state === undefined ? {} : { state }),
+    credentials: credentials.ok
+      ? credentials.value
+      : { password: active.user.passwordHash !== undefined, methods: [] },
+    altMethods,
+    enabledAltMethods: deps.altRegistry.list(),
+  };
 }
 
 /**
@@ -548,16 +684,7 @@ function sendFormError(
   state: PageState,
   status = 400,
 ): void {
-  sendHtml(
-    res,
-    status,
-    renderProfilePage({
-      user: active.user,
-      csrf: active.record.csrfToken,
-      publicUrl: deps.publicUrl,
-      state,
-    }),
-  );
+  sendHtml(res, status, renderProfilePage(pageOptionsFor(deps, active, state)));
 }
 
 /**
@@ -846,6 +973,80 @@ function removeWatchOnly(
     user,
   );
   sendRedirect(res, 303, `${PROFILE_PATH}?saved=roles`);
+}
+
+/**
+ * `POST /__liveshare/profile/auth-methods/unlink`: отвязать ключ (§6.4).
+ *
+ * Guard `last-credential` общий с админ-панелью (`AdminService.unlinkAltIdentity`):
+ * последний способ входа снять нельзя. После успеха все сессии пользователя
+ * гасятся и выдаётся новая в той же области — отвязанный ключ не должен
+ * опираться на ранее выданную сессию (как при смене пароля, §6.2).
+ * @param req - запрос.
+ * @param res - ответ.
+ * @param deps - зависимости.
+ */
+async function handleUnlinkKey(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: ProfileDeps,
+): Promise<void> {
+  const active = requireActive(req, res, deps);
+  if (active === undefined) return;
+  if (isBlocked(active.user, deps)) {
+    sendHtml(res, 403, renderProfileBlocked());
+    return;
+  }
+  const form = await readFormSafely(req, res, deps);
+  if (form === undefined) return;
+  if (!deps.sessions.verifyCsrf(active.record, firstValue(form, "csrf"))) {
+    sendHtml(res, 403, renderForbidden());
+    return;
+  }
+  const method = firstValue(form, "method");
+  const outcome = deps.admin.unlinkAltIdentity(
+    active.user.userId,
+    { method, externalId: firstValue(form, "externalId") },
+    relayActorKey(active.user),
+  );
+  if (!outcome.ok) {
+    const message =
+      outcome.error === "last-credential"
+        ? "Add a password or another key before unlinking the last one."
+        : outcome.error === "auth-method-not-found"
+          ? "This key is not linked to the account."
+          : "The key could not be unlinked.";
+    const status =
+      outcome.error === "last-credential"
+        ? 409
+        : outcome.error === "auth-method-not-found"
+          ? 404
+          : 400;
+    sendFormError(
+      res,
+      deps,
+      active,
+      { error: { action: "auth-methods", message } },
+      status,
+    );
+    return;
+  }
+  const now = deps.now();
+  deps.sessions.revokeUser(active.user.userId);
+  const issued = deps.sessions.issue(active.user.userId, active.scope, now);
+  setSessionCookie(req, res, deps, active.scope, issued.token, issued.expiresAt);
+  const methodObject = deps.altRegistry.knownMethod(outcome.value.method);
+  const shownKey =
+    methodObject === undefined
+      ? outcome.value.externalId
+      : methodObject.formatExternalId(outcome.value.externalId);
+  recordAudit(
+    deps,
+    "user.auth.unlink",
+    `user=${active.user.userId} method=${outcome.value.method} key=${shownKey}`,
+    active.user,
+  );
+  sendRedirect(res, 303, `${PROFILE_PATH}?unlinked=1`);
 }
 
 /**

@@ -496,3 +496,36 @@ describe("страница регистрации: активация", () => {
     expect(body).toContain("ownerIdentitySubject: owner2");
   });
 });
+
+describe("страница регистрации: активация ключом (альт-вход)", () => {
+  it("блок «Activate with Nostr» появляется только при включённом методе", async () => {
+    const on = await startRelay({ RELAY_AUTH_METHODS: "nostr" });
+    try {
+      const invite = seedInvite(on.relay);
+      const html = await (
+        await fetch(`${on.baseUrl}/__liveshare/register?token=${invite.token}`)
+      ).text();
+      expect(html).toContain("Activate with Nostr");
+      expect(html).toContain('data-purpose="register"');
+      expect(html).toContain(`data-invite-token="${invite.token}"`);
+      expect(html).toContain("no password is set");
+      // Форма пароля остаётся целиком: пользователь выбирает одно из двух.
+      expect(html).toContain('name="password"');
+    } finally {
+      await on.relay.close();
+      rmSync(on.dir, { recursive: true, force: true });
+    }
+
+    const off = await startRelay();
+    try {
+      const invite = seedInvite(off.relay);
+      const html = await (
+        await fetch(`${off.baseUrl}/__liveshare/register?token=${invite.token}`)
+      ).text();
+      expect(html).not.toContain("Activate with Nostr");
+    } finally {
+      await off.relay.close();
+      rmSync(off.dir, { recursive: true, force: true });
+    }
+  });
+});

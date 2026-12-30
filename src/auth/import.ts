@@ -18,7 +18,14 @@
 import { existsSync } from "node:fs";
 import { isValidIdentifier, isValidSubjectId } from "../admin/identifiers.js";
 import type { Logger } from "../log/index.js";
-import type { ImportUsersResult, UserStore } from "../store/index.js";
+import type {
+  AuthMethodStore,
+  ImportAuthMethod,
+  ImportUserRecord,
+  ImportUsersResult,
+  UserStore,
+} from "../store/index.js";
+import { NOSTR_METHOD_ID, normalizeNostrExternalId } from "./alt/nostr.js";
 import { loadUsers, UsersFileError, type UserRecord } from "./users.js";
 
 /** Логгер импорта: достаточно `info` и `warn` (в тестах — заглушка). */
@@ -28,7 +35,9 @@ export type ImportLogger = Pick<Logger, "info" | "warn">;
 export type ImportSkipReason =
   | "invalid-user-id"
   | "invalid-subject-id"
-  | "duplicate-subject";
+  | "duplicate-subject"
+  | "invalid-nostr-pubkey"
+  | "duplicate-nostr-pubkey";
 
 /** Найденная проблема записи (для fail-fast и предупреждения). */
 interface ImportProblem {
@@ -45,25 +54,33 @@ interface ImportProblem {
  * молча, ещё до валидации: legacy-значения (`Alice`, `user@example.com`)
  * продолжают жить в таблице и не должны давать предупреждений на каждом старте.
  * @param users - хранилище пользователей.
+ * @param authMethods - хранилище привязок ключей (проверка занятости ключа).
  * @param record - запись из файла.
  * @param pendingSubjects - `subjectId` уже принятых в этом проходе записей.
- * @returns проблема или undefined, если запись можно импортировать.
+ * @param pendingKeys - внешние ключи уже принятых в этом проходе записей.
+ * @returns проблема и/или нормализованная привязка ключа.
  */
 function checkRecord(
   users: UserStore,
+  authMethods: AuthMethodStore | undefined,
   record: UserRecord,
   pendingSubjects: ReadonlyMap<string, string>,
-): ImportProblem | undefined {
+  pendingKeys: ReadonlyMap<string, string>,
+): { readonly problem?: ImportProblem; readonly binding?: ImportAuthMethod } {
   if (!isValidIdentifier(record.userId)) {
     return {
-      reason: "invalid-user-id",
-      message: `user ${record.userId}: invalid user id (expected [A-Za-z0-9][A-Za-z0-9_.-]{0,63})`,
+      problem: {
+        reason: "invalid-user-id",
+        message: `user ${record.userId}: invalid user id (expected [A-Za-z0-9][A-Za-z0-9_.-]{0,63})`,
+      },
     };
   }
   if (!isValidSubjectId(record.subjectId)) {
     return {
-      reason: "invalid-subject-id",
-      message: `user ${record.userId}: invalid subject id ${record.subjectId} (expected [A-Za-z0-9][A-Za-z0-9_.-]{0,63})`,
+      problem: {
+        reason: "invalid-subject-id",
+        message: `user ${record.userId}: invalid subject id ${record.subjectId} (expected [A-Za-z0-9][A-Za-z0-9_.-]{0,63})`,
+      },
     };
   }
   const owner =
@@ -71,12 +88,59 @@ function checkRecord(
     pendingSubjects.get(record.subjectId);
   if (owner !== undefined) {
     return {
-      reason: "duplicate-subject",
-      message: `user ${record.userId}: subject id ${record.subjectId} is already used by ${owner}`,
-      ownerId: owner,
+      problem: {
+        reason: "duplicate-subject",
+        message: `user ${record.userId}: subject id ${record.subjectId} is already used by ${owner}`,
+        ownerId: owner,
+      },
     };
   }
-  return undefined;
+  if (record.nostrPubkey === undefined || record.nostrPubkey === "") return {};
+  // Негодный ключ — ошибка формата записи (§1.4): при пустой таблице это
+  // `UsersFileError`, при непустой — пропуск записи с предупреждением.
+  const externalId = normalizeNostrExternalId(record.nostrPubkey);
+  if (externalId === undefined) {
+    return {
+      problem: {
+        reason: "invalid-nostr-pubkey",
+        message: `user ${record.userId}: invalid nostrPubkey (expected npub1… or 64 hex characters)`,
+      },
+    };
+  }
+  const keyOwner =
+    authMethods?.findUserIdByExternalId(NOSTR_METHOD_ID, externalId) ??
+    pendingKeys.get(externalId);
+  if (keyOwner !== undefined) {
+    return {
+      problem: {
+        reason: "duplicate-nostr-pubkey",
+        message: `user ${record.userId}: nostr public key is already linked to ${keyOwner}`,
+        ownerId: keyOwner,
+      },
+    };
+  }
+  return { binding: { method: NOSTR_METHOD_ID, externalId } };
+}
+
+/**
+ * Превратить запись файла в запись импорта (с нормализованной привязкой ключа).
+ * @param record - запись из users.yaml.
+ * @param binding - нормализованный внешний ключ (или undefined).
+ * @returns запись для `UserStore.importUsers`.
+ */
+function toImportRecord(
+  record: UserRecord,
+  binding: ImportAuthMethod | undefined,
+): ImportUserRecord {
+  return {
+    userId: record.userId,
+    subjectId: record.subjectId,
+    displayName: record.displayName,
+    passwordHash: record.passwordHash,
+    roles: record.roles,
+    ...(record.disabled === true ? { disabled: true } : {}),
+    ...(binding === undefined ? {} : { authMethods: [binding] }),
+  };
 }
 
 /**
@@ -91,6 +155,9 @@ function checkRecord(
  * @param records - записи из файла.
  * @param now - текущее время.
  * @param logger - логгер (`users.imported`, `users.import.skipped`).
+ * @param authMethods - хранилище привязок ключей: нужно для `nostrPubkey`
+ *   (проверка занятости ключа и запись привязки, §1.4). Без него поле
+ *   игнорируется — старые вызовы продолжают работать.
  * @returns сколько записей добавлено и сколько пропущено.
  * @throws {UsersFileError} таблица пуста, а запись не проходит проверку.
  */
@@ -99,10 +166,12 @@ export function importUsersFromRecords(
   records: readonly UserRecord[],
   now: number,
   logger?: ImportLogger,
+  authMethods?: AuthMethodStore,
 ): ImportUsersResult {
   const failFast = users.isEmpty();
-  const accepted: UserRecord[] = [];
+  const accepted: ImportUserRecord[] = [];
   const pendingSubjects = new Map<string, string>();
+  const pendingKeys = new Map<string, string>();
   let skipped = 0;
   for (const record of records) {
     // Штатный пропуск: пользователь уже есть (в том числе мягко удалён).
@@ -110,22 +179,33 @@ export function importUsersFromRecords(
       skipped += 1;
       continue;
     }
-    const problem = checkRecord(users, record, pendingSubjects);
-    if (problem !== undefined) {
-      if (failFast) throw new UsersFileError(problem.message);
+    const checked = checkRecord(
+      users,
+      authMethods,
+      record,
+      pendingSubjects,
+      pendingKeys,
+    );
+    if (checked.problem !== undefined) {
+      if (failFast) throw new UsersFileError(checked.problem.message);
       skipped += 1;
-      logger?.warn("users.import.skipped", problem.message, {
+      logger?.warn("users.import.skipped", checked.problem.message, {
         detail: {
-          reason: problem.reason,
+          reason: checked.problem.reason,
           userId: record.userId,
           subjectId: record.subjectId,
-          ...(problem.ownerId === undefined ? {} : { ownerId: problem.ownerId }),
+          ...(checked.problem.ownerId === undefined
+            ? {}
+            : { ownerId: checked.problem.ownerId }),
         },
       });
       continue;
     }
     pendingSubjects.set(record.subjectId, record.userId);
-    accepted.push(record);
+    // Ключ без хранилища привязок импортировать некуда: запись проходит без него.
+    const binding = authMethods === undefined ? undefined : checked.binding;
+    if (binding !== undefined) pendingKeys.set(binding.externalId, record.userId);
+    accepted.push(toImportRecord(record, binding));
   }
   const imported = users.importUsers(accepted, now);
   const result: ImportUsersResult = {
@@ -152,6 +232,7 @@ export function importUsersFromRecords(
  * @param now - текущее время.
  * @param logger - логгер (`users.imported`, `users.import.skipped`,
  *   `users.import.failed`).
+ * @param authMethods - хранилище привязок ключей (для `nostrPubkey`, §1.4).
  * @returns сколько пользователей добавлено.
  * @throws {UsersFileError} таблица пуста, а файл невалиден (fail-fast).
  */
@@ -160,6 +241,7 @@ export function bootstrapUsersFromYaml(
   usersFile: string,
   now: number,
   logger?: ImportLogger,
+  authMethods?: AuthMethodStore,
 ): number {
   if (usersFile === "" || !existsSync(usersFile)) return 0;
   const failFast = users.isEmpty();
@@ -174,5 +256,5 @@ export function bootstrapUsersFromYaml(
     });
     return 0;
   }
-  return importUsersFromRecords(users, records, now, logger).added;
+  return importUsersFromRecords(users, records, now, logger, authMethods).added;
 }

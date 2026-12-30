@@ -9,8 +9,10 @@
 
 import { isValidIdentifier, isValidSubjectId } from "../identifiers.js";
 import type { InviteStatus } from "../invites.js";
-import type { AdminErrorCode, InviteView } from "../service.js";
+import type { AdminErrorCode, AuthMethodsView, InviteView } from "../service.js";
 import { MIN_PASSWORD_LENGTH } from "../service.js";
+import type { AltAuthMethod } from "../../auth/alt/types.js";
+import { renderAltAuthBlock, renderAltAuthScript } from "../../auth/alt/client.js";
 import type { UserRole } from "../../auth/roles.js";
 import { toIsoString } from "../../shared/crypto.js";
 import type { StoredUser } from "../../store/index.js";
@@ -79,6 +81,14 @@ export function errorMessage(code: AdminErrorCode): string {
       return "Set RELAY_PUBLIC_URL to issue invite links";
     case "external-id-taken":
       return "This key is already linked to another account.";
+    case "invalid-external-id":
+      return "That does not look like a valid public key.";
+    case "auth-method-not-found":
+      return "This key is not linked to the account.";
+    case "last-credential":
+      return "Add a password or another key before unlinking the last one.";
+    case "method-unavailable":
+      return "This sign-in method is not available on this relay.";
   }
 }
 
@@ -132,13 +142,30 @@ export function renderForbiddenPage(): string {
 
 /**
  * Страница входа администратора (§7.2).
- * @param options - текст ошибки и проверенный `returnTo`.
+ *
+ * Если включён альтернативный метод, под формой пароля появляется разделитель
+ * `or` и кнопка **Sign in with …** (`data-purpose="login"`, `data-scope="admin"`,
+ * §1.9): не-админ после подписи получает `not-allowed`, admin-сессия не выдаётся.
+ * @param options - текст ошибки, проверенный `returnTo` и включённые методы.
  * @returns HTML.
  */
 export function renderAdminLoginPage(options: {
   readonly error?: string;
   readonly returnTo: string;
+  readonly altMethods?: readonly AltAuthMethod[];
 }): string {
+  const altMethods = options.altMethods ?? [];
+  const altBlocks = altMethods
+    .map((method) =>
+      renderAltAuthBlock({
+        method,
+        purpose: "login",
+        scope: "admin",
+        returnTo: options.returnTo,
+      }),
+    )
+    .join("\n");
+  const altScript = altMethods.length === 0 ? "" : renderAltAuthScript();
   return renderDocument({
     title: "Sign in to the admin panel",
     body: `<main>
@@ -151,10 +178,11 @@ ${renderError(options.error)}
   <label for="password">Password</label>
   <input id="password" name="password" type="password" autocomplete="current-password" required>
   <button type="submit">Sign in</button>
-</form>
+</form>${altBlocks}
 <footer>
   <p class="lede"><a href="/__liveshare/viewer-login">Viewer sign in</a> · <a href="/__liveshare/owner-login">Owner sign in</a> · <a href="/__liveshare/profile">Profile</a></p>
 </footer>
+${altScript}
 </main>`,
   });
 }
@@ -213,20 +241,39 @@ export function roleBadges(roles: readonly UserRole[]): string {
     .join("");
 }
 
+/** Способы входа для бейджей статуса (пароль и привязки ключей). */
+export interface CredentialsBadges {
+  /** Есть ли пароль (`users.password_hash IS NOT NULL`). */
+  readonly password: boolean;
+  readonly methods: readonly { readonly method: string }[];
+}
+
 /**
  * Бейджи статуса пользователя (§7.2).
  * @param user - пользователь.
  * @param deleted - строка со вкладки Deleted.
+ * @param credentials - способы входа: пароль и привязки ключей.
  * @returns HTML.
  */
-export function userStatusBadges(user: StoredUser, deleted: boolean): string {
+export function userStatusBadges(
+  user: StoredUser,
+  deleted: boolean,
+  credentials: CredentialsBadges = {
+    password: user.passwordHash !== undefined,
+    methods: [],
+  },
+): string {
   const badges: string[] = [];
   if (deleted) badges.push(renderBadge("deleted", "muted"));
   if (user.disabled) badges.push(renderBadge("disabled", "warn"));
   if (user.roles.includes("banned")) badges.push(renderBadge("banned", "danger"));
   // «Ожидает активации»: нет ни пароля, ни привязанного ключа (§1.7).
-  if (user.passwordHash === undefined) {
+  if (!credentials.password && credentials.methods.length === 0) {
     badges.push(renderBadge("pending activation", "warn"));
+  }
+  // Привязки показываются бейджем метода (`nostr`) — видно, чем ещё входит аккаунт.
+  for (const method of new Set(credentials.methods.map((item) => item.method))) {
+    badges.push(renderBadge(method, "ok"));
   }
   if (!isValidIdentifier(user.userId) || !isValidSubjectId(user.subjectId)) {
     badges.push(renderBadge("non-standard identifier", "muted"));
@@ -244,8 +291,19 @@ export function renderUsersPage(options: {
   readonly tab: "active" | "deleted";
   readonly query: string;
   readonly csrf: string;
+  /**
+   * Способы входа пользователя: нужны для бейджей `pending activation` и методов
+   * (§7.2). Без функции считаются только по строке пользователя (пароль).
+   */
+  readonly credentialsOf?: (userId: string) => CredentialsBadges;
 }): string {
   const deleted = options.tab === "deleted";
+  const credentialsOf =
+    options.credentialsOf ??
+    ((userId: string): CredentialsBadges => {
+      const user = options.users.find((item) => item.userId === userId);
+      return { password: user?.passwordHash !== undefined, methods: [] };
+    });
   const tabHref = (tab: "active" | "deleted"): string => {
     const params = new URLSearchParams();
     if (tab === "deleted") params.set("tab", "deleted");
@@ -259,7 +317,7 @@ export function renderUsersPage(options: {
     `<a href="${escapeHtml(userCardHref(user.userId))}">${escapeHtml(user.userId)}</a>`,
     escapeHtml(user.displayName),
     roleBadges(user.roles),
-    userStatusBadges(user, deleted),
+    userStatusBadges(user, deleted, credentialsOf(user.userId)),
     escapeHtml(toIsoString(user.createdAt)),
   ]);
   const tabs = `<div class="tabs">${tabLink("active", "Active")}${tabLink("deleted", "Deleted")}</div>`;
@@ -409,7 +467,13 @@ const ROLE_LABELS: Readonly<Record<UserRole, string>> = {
 };
 
 /** Секции карточки, к которым относится ошибка формы. */
-export type UserCardAction = "profile" | "password" | "roles" | "delete" | "state";
+export type UserCardAction =
+  | "profile"
+  | "password"
+  | "roles"
+  | "delete"
+  | "state"
+  | "auth-methods";
 
 /** Опции карточки пользователя. */
 export interface UserCardPageOptions {
@@ -422,6 +486,12 @@ export interface UserCardPageOptions {
   readonly displayName?: string;
   /** Отмеченные роли при ошибке формы ролей. */
   readonly roles?: readonly UserRole[];
+  /** Способы входа аккаунта: пароль и привязки ключей (§7.2, §7.6). */
+  readonly credentials?: AuthMethodsView;
+  /** Методы, известные сборке: подписи и `npub1…` даже у выключенного метода. */
+  readonly altMethods?: readonly AltAuthMethod[];
+  /** Включённые методы (`RELAY_AUTH_METHODS`): из них собирается форма Link key. */
+  readonly enabledAltMethods?: readonly AltAuthMethod[];
 }
 
 /**
@@ -437,6 +507,14 @@ export function renderUserCardPage(options: UserCardPageOptions): string {
   const { user, csrf } = options;
   const deleted = user.deletedAt !== undefined;
   const base = userCardHref(user.userId);
+  const credentials: AuthMethodsView = options.credentials ?? {
+    password: user.passwordHash !== undefined,
+    methods: [],
+  };
+  const altMethods = options.altMethods ?? [];
+  const enabledAltMethods = options.enabledAltMethods ?? altMethods;
+  const methodById = (id: string): AltAuthMethod | undefined =>
+    altMethods.find((method) => method.id === id);
   const selected =
     options.roles ?? user.roles.filter((role) => PANEL_ROLES.includes(role));
   const errorFor = (action: UserCardAction): string | undefined =>
@@ -445,7 +523,7 @@ export function renderUserCardPage(options: UserCardPageOptions): string {
       : undefined;
 
   const header = `<h1>${escapeHtml(user.displayName)}</h1>
-<p class="lede">Login <strong>${escapeHtml(user.userId)}</strong> ${userStatusBadges(user, deleted)}</p>
+<p class="lede">Login <strong>${escapeHtml(user.userId)}</strong> ${userStatusBadges(user, deleted, credentials)}</p>
 <p class="lede">Created ${escapeHtml(toIsoString(user.createdAt))} · Updated ${escapeHtml(toIsoString(user.updatedAt))}</p>`;
 
   const restore = deleted
@@ -524,6 +602,76 @@ ${renderError(errorFor("password"))}
 <p class="lede">${user.passwordHash === undefined ? "This account has no password yet (it signs in with a key)." : "Resetting the password revokes every session of the user."}</p>
 </section>`;
 
+  const authRows = credentials.methods.map((binding) => {
+    const method = methodById(binding.method);
+    const shownKey =
+      method === undefined
+        ? binding.externalId
+        : method.formatExternalId(binding.externalId);
+    const unlink = deleted
+      ? ""
+      : `<form method="post" action="${escapeHtml(`${base}/auth-methods/unlink`)}" class="inline">
+  <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+  <input type="hidden" name="method" value="${escapeHtml(binding.method)}">
+  <input type="hidden" name="externalId" value="${escapeHtml(binding.externalId)}">
+  <button class="secondary" type="submit">Unlink</button>
+</form>`;
+    return [
+      escapeHtml(method?.label ?? binding.method),
+      `<code>${escapeHtml(shownKey)}</code>`,
+      escapeHtml(toIsoString(binding.createdAt)),
+      binding.lastUsedAt === undefined
+        ? "never"
+        : escapeHtml(toIsoString(binding.lastUsedAt)),
+      unlink,
+    ];
+  });
+  const passwordRow = [
+    "Password",
+    credentials.password ? "set" : "not set",
+    "",
+    "",
+    "",
+  ];
+  // Привязка к выключенному методу разрешена, но вход по ней не сработает до
+  // включения в RELAY_AUTH_METHODS — админ должен это видеть (§7.6, §8.3).
+  const disabledMethodNotes = [...new Set(credentials.methods.map((item) => item.method))]
+    .filter((id) => !enabledAltMethods.some((method) => method.id === id))
+    .map(
+      (id) =>
+        `<p class="lede">method ${escapeHtml(id)} is not enabled — sign-in won't work until RELAY_AUTH_METHODS includes ${escapeHtml(id)}</p>`,
+    )
+    .join("\n");
+  const methodField =
+    enabledAltMethods.length === 1
+      ? `<input type="hidden" name="method" value="${escapeHtml(enabledAltMethods[0]?.id ?? "")}">`
+      : `<label for="method">Method</label>
+  <select id="method" name="method">
+${enabledAltMethods.map((method) => `    <option value="${escapeHtml(method.id)}">${escapeHtml(method.label)}</option>`).join("\n")}
+  </select>`;
+  const linkForm =
+    deleted || enabledAltMethods.length === 0
+      ? ""
+      : `<form method="post" action="${escapeHtml(`${base}/auth-methods`)}">
+  <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+  ${methodField}
+  <label for="externalId">npub or hex public key</label>
+  <input id="externalId" name="externalId" required>
+  <button type="submit">Link</button>
+</form>
+<p class="lede">Linking a key does not require a signature: only administrators can do it, and every link is written to the audit log.</p>`;
+  const authMethodsSection = `<section id="auth-methods">
+<h2>Sign-in methods</h2>
+${renderError(errorFor("auth-methods"))}
+${renderTable({
+  head: ["Method", "Key", "Linked", "Last used", ""],
+  rows: [passwordRow, ...authRows],
+  empty: "No sign-in methods.",
+})}
+${disabledMethodNotes}
+${linkForm}
+</section>`;
+
   const dshSection = user.roles.includes("owner")
     ? renderDshSetupInstructions(user, { publicUrl: options.publicUrl })
     : "";
@@ -537,6 +685,7 @@ ${rolesSection}
 ${profileSection}
 ${stateSection}
 ${passwordSection}
+${authMethodsSection}
 ${dshSection}
 <p><a href="${escapeHtml(`${ADMIN_UI_ROOT}audit?user=${encodeURIComponent(user.userId)}`)}">Audit log for this user</a> · <a href="${ADMIN_UI_ROOT}">Back to users</a></p>`,
   });

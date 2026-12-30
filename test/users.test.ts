@@ -343,4 +343,46 @@ describe("exportUsersYaml", () => {
       expect(loadUsers(path)[0]).not.toHaveProperty("disabled");
     });
   });
+
+  it("nostrPubkey: читается из файла и экспортируется как npub1…", async () => {
+    const { formatNostrExternalId } = await import("../src/auth/alt/nostr.js");
+    const hex = "ab".repeat(32);
+    const npub = formatNostrExternalId(hex);
+    withUsersFile(
+      `users:
+  alice:
+    subjectId: alice
+    displayName: Alice
+    password: scrypt$c2FsdA$aGFzaA
+    nostrPubkey: ${hex}
+    roles:
+      - viewer
+`,
+      (path) => {
+        const parsed = loadUsers(path);
+        expect(parsed[0]?.nostrPubkey).toBe(hex);
+        const text = exportUsersYaml(parsed);
+        // Экспорт пишет человекочитаемый вид, даже если в файле был hex.
+        expect(text).toContain(`nostrPubkey: ${npub}`);
+        withUsersFile(text, (again) => {
+          expect(loadUsers(again)[0]?.nostrPubkey).toBe(npub);
+        });
+      },
+    );
+  });
+
+  it("неизвестное поле по-прежнему ошибка разбора", () => {
+    withUsersFile(
+      `users:
+  alice:
+    password: scrypt$c2FsdA$aGFzaA
+    mystery: 1
+    roles:
+      - viewer
+`,
+      (path) => {
+        expect(() => loadUsers(path)).toThrow(UsersFileError);
+      },
+    );
+  });
 });

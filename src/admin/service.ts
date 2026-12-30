@@ -15,6 +15,8 @@
  */
 
 import { hashPassword } from "../auth/users.js";
+import type { AltAuthRegistry } from "../auth/alt/registry.js";
+import type { AltAuthMethod } from "../auth/alt/types.js";
 import {
   capabilitiesOf,
   isUserRole,
@@ -27,6 +29,7 @@ import { randomToken, toIsoString } from "../shared/crypto.js";
 import {
   hashToken,
   type AuditStore,
+  type AuthMethodRecord,
   type AuthMethodStore,
   type InviteRecord,
   type InviteStore,
@@ -60,6 +63,10 @@ export type AdminErrorCode =
   | "invite-invalid"
   | "invite-not-found"
   | "external-id-taken"
+  | "invalid-external-id"
+  | "auth-method-not-found"
+  | "last-credential"
+  | "method-unavailable"
   | "public-url-not-configured";
 
 /** Результат админ-операции. */
@@ -75,6 +82,11 @@ export interface AdminServiceDeps {
   readonly invites: InviteStore;
   /** Привязки альтернативных способов входа: активация приглашения ключом (§3.4). */
   readonly authMethods: AuthMethodStore;
+  /**
+   * Реестр альтернативных методов: нормализация внешнего ключа при привязке
+   * (`known`, `knownMethod`; привязать можно и выключенный метод, §8.3).
+   */
+  readonly altRegistry: AltAuthRegistry;
   /** Отзыв сессий при бане, снятии `admin`, сбросе пароля и удалении. */
   readonly sessions: SessionService;
   /** Публичный URL релея: из него собирается ссылка приглашения. */
@@ -91,6 +103,44 @@ export interface CreateUserRequest {
   readonly displayName?: string;
   readonly password?: string;
   readonly roles: readonly string[];
+  /**
+   * Внешние ключи, привязываемые в той же транзакции, что и аккаунт (§7.6):
+   * с ними пароль можно не задавать — аккаунт сразу активирован.
+   */
+  readonly authMethods?: readonly AuthMethodInput[];
+}
+
+/** Внешний ключ в запросе на привязку (`POST /users`, панель, JSON-API, CLI). */
+export interface AuthMethodInput {
+  /** id метода (`nostr`). */
+  readonly method: string;
+  /** Ключ в принимаемом методом виде (`npub1…` или hex). */
+  readonly externalId: string;
+}
+
+/** Привязка ключа в ответах API: только публичный ключ, без секретов. */
+export interface AuthMethodView {
+  readonly method: string;
+  /** Канонический внешний ключ (для `nostr` — hex pubkey). */
+  readonly externalId: string;
+  readonly createdAt: number;
+  readonly lastUsedAt?: number;
+}
+
+/** Способы входа аккаунта (§7.4): пароль и привязанные ключи. */
+export interface AuthMethodsView {
+  /** Есть ли пароль (`users.password_hash IS NOT NULL`). */
+  readonly password: boolean;
+  readonly methods: readonly AuthMethodView[];
+}
+
+/** Итог привязки внешнего ключа. */
+export interface LinkedAltIdentity {
+  readonly userId: string;
+  readonly method: string;
+  readonly externalId: string;
+  /** `false` — такая привязка уже была (идемпотентно). */
+  readonly created: boolean;
 }
 
 /** Входные данные для выпуска приглашения. */
@@ -237,6 +287,25 @@ function isUniqueUserConflict(error: unknown): boolean {
   return error.message.includes("UNIQUE constraint failed: users.");
 }
 
+/**
+ * Конфликт уникальности привязки ключа (`user_auth_methods`): ключ занят другим
+ * аккаунтом. Для вызывающего это `external-id-taken`, а не сбой БД.
+ */
+function isUniqueAuthMethodConflict(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return error.message.includes("UNIQUE constraint failed: user_auth_methods.");
+}
+
+/** Представление привязки для JSON-API (§7.4). */
+function toAuthMethodView(record: AuthMethodRecord): AuthMethodView {
+  return {
+    method: record.method,
+    externalId: record.externalId,
+    createdAt: record.createdAt,
+    ...(record.lastUsedAt === undefined ? {} : { lastUsedAt: record.lastUsedAt }),
+  };
+}
+
 /** Админ-сервис. */
 export class AdminService {
   constructor(private readonly deps: AdminServiceDeps) {}
@@ -275,6 +344,26 @@ export class AdminService {
       return err("subject-exists");
     }
 
+    // Ключи проверяются до создания аккаунта: негодный ключ или занятый чужой
+    // ключ не должны оставлять пользователя без привязки (§7.6).
+    const bindings: { readonly method: AltAuthMethod; readonly externalId: string }[] = [];
+    for (const requested of input.authMethods ?? []) {
+      const resolved = this.resolveAuthMethod(requested);
+      if (!resolved.ok) return err(resolved.error);
+      const duplicate = bindings.some(
+        (binding) =>
+          binding.method.id === resolved.value.method.id &&
+          binding.externalId === resolved.value.externalId,
+      );
+      if (duplicate) continue;
+      const owner = this.deps.authMethods.findUserIdByExternalId(
+        resolved.value.method.id,
+        resolved.value.externalId,
+      );
+      if (owner !== undefined) return err("external-id-taken");
+      bindings.push(resolved.value);
+    }
+
     let passwordHash: string | undefined;
     if (input.password !== undefined && input.password !== "") {
       if (input.password.length < MIN_PASSWORD_LENGTH)
@@ -282,17 +371,148 @@ export class AdminService {
       passwordHash = await hashPassword(input.password);
     }
 
-    this.deps.users.create({
-      userId,
-      subjectId,
-      displayName: input.displayName ?? userId,
-      passwordHash,
-      roles,
-      now: this.deps.now(),
-    });
+    try {
+      this.deps.users.create({
+        userId,
+        subjectId,
+        displayName: input.displayName ?? userId,
+        passwordHash,
+        roles,
+        ...(bindings.length === 0
+          ? {}
+          : {
+              authMethods: bindings.map((binding) => ({
+                method: binding.method.id,
+                externalId: binding.externalId,
+              })),
+            }),
+        now: this.deps.now(),
+      });
+    } catch (error) {
+      // Гонка за ключ: привязку успел создать другой аккаунт (транзакция
+      // откатилась целиком — пользователь не создан).
+      if (isUniqueAuthMethodConflict(error)) return err("external-id-taken");
+      if (isUniqueUserConflict(error)) return err("user-exists");
+      throw error;
+    }
     this.recordAudit("admin.user.create", `user=${userId}`, actorKey);
     const created = this.deps.users.get(userId);
     return created === undefined ? err("user-not-found") : ok(created);
+  }
+
+  /**
+   * Способы входа аккаунта: пароль и привязанные ключи (§7.4).
+   * @param userId - id пользователя (в том числе мягко удалённого).
+   * @returns пароль (есть/нет) и привязки.
+   */
+  getAuthMethods(userId: string): AdminOutcome<AuthMethodsView> {
+    const user = this.deps.users.find(userId);
+    if (user === undefined) return err("user-not-found");
+    return ok({
+      password: user.passwordHash !== undefined,
+      methods: this.deps.authMethods.listByUser(userId).map(toAuthMethodView),
+    });
+  }
+
+  /**
+   * Привязать внешний ключ к аккаунту без подписи (§7.6).
+   *
+   * Операторское действие (панель, JSON-API, CLI): владелец ключа всё равно не
+   * войдёт, пока не подпишет challenge, но привязка «чужого» ключа даст ему
+   * вход — поэтому действие доступно только администратору и пишется в аудит.
+   * Метод проверяется по сборке (`knownMethod`): привязать можно и к
+   * выключенному методу — привязка «спит» до его включения (§8.3).
+   * @param userId - id пользователя.
+   * @param input - метод и ключ (`npub1…` или hex).
+   * @param actorKey - кто привязал.
+   * @returns канонический ключ и признак «создано впервые».
+   */
+  linkAltIdentity(
+    userId: string,
+    input: AuthMethodInput,
+    actorKey: string = ADMIN_API_ACTOR,
+  ): AdminOutcome<LinkedAltIdentity> {
+    const user = this.deps.users.find(userId);
+    if (user === undefined || user.deletedAt !== undefined) {
+      return err("user-not-found");
+    }
+    const resolved = this.resolveAuthMethod(input);
+    if (!resolved.ok) return err(resolved.error);
+    const { method, externalId } = resolved.value;
+    const linked = this.deps.authMethods.link(
+      userId,
+      method.id,
+      externalId,
+      this.deps.now(),
+    );
+    if (linked === "conflict") return err("external-id-taken");
+    this.recordAudit(
+      "admin.user.auth.link",
+      `user=${userId} method=${method.id} key=${method.formatExternalId(externalId)}`,
+      actorKey,
+    );
+    return ok({
+      userId,
+      method: method.id,
+      externalId,
+      created: linked === "created",
+    });
+  }
+
+  /**
+   * Отвязать внешний ключ от аккаунта (§7.6).
+   *
+   * Guard `last-credential`: аккаунт без пароля и без других привязок нельзя
+   * оставить без способа входа. Проверка и удаление идут одной транзакцией
+   * (`AuthMethodStore.unlinkGuarded`), поэтому два параллельных действия не
+   * могут снять и пароль, и последний ключ. Сессии пользователя отзываются:
+   * отвязанный ключ не должен продолжать жить в ранее выданной сессии.
+   * @param userId - id пользователя.
+   * @param input - метод и ключ.
+   * @param actorKey - кто отвязал.
+   * @returns отвязанный ключ.
+   */
+  unlinkAltIdentity(
+    userId: string,
+    input: AuthMethodInput,
+    actorKey: string = ADMIN_API_ACTOR,
+  ): AdminOutcome<{
+    readonly userId: string;
+    readonly method: string;
+    readonly externalId: string;
+  }> {
+    const user = this.deps.users.find(userId);
+    if (user === undefined || user.deletedAt !== undefined) {
+      return err("user-not-found");
+    }
+    const resolved = this.resolveAuthMethod(input);
+    if (!resolved.ok) return err(resolved.error);
+    const { method, externalId } = resolved.value;
+    const result = this.deps.authMethods.unlinkGuarded(userId, method.id, externalId);
+    if (result === "not-found") return err("auth-method-not-found");
+    if (result === "last-credential") return err("last-credential");
+    this.deps.sessions.revokeUser(userId);
+    this.recordAudit(
+      "admin.user.auth.unlink",
+      `user=${userId} method=${method.id} key=${method.formatExternalId(externalId)}`,
+      actorKey,
+    );
+    return ok({ userId, method: method.id, externalId });
+  }
+
+  /**
+   * Разобрать запрос на привязку ключа: метод известен сборке, ключ нормализован.
+   * @param input - метод и ключ в сыром виде.
+   * @returns нормализованный ключ и объект метода либо код ошибки.
+   */
+  private resolveAuthMethod(
+    input: AuthMethodInput,
+  ): AdminOutcome<{ readonly method: AltAuthMethod; readonly externalId: string }> {
+    const method = this.deps.altRegistry.knownMethod(input.method);
+    if (method === undefined) return err("method-unavailable");
+    const externalId = method.normalizeExternalId(input.externalId);
+    if (externalId === undefined) return err("invalid-external-id");
+    return ok({ method, externalId });
   }
 
   /** Обновить профиль (displayName, disabled). */
